@@ -1,0 +1,20 @@
+{
+  "name": "v3.1",
+  "history_multiplier": 3,
+  "history_floor_frames": 30,
+  "history": "max(3*C_nominal,30)",
+  "attention_mode": "block_bidirectional",
+  "pos_offset": 4,
+  "task_prefix": false,
+  "tiers": [5,6,7,8,9,10,11,12,13,14,15,16],
+  "right_context": [0,1,2],
+  "cache": "最多 H(max_tier_frames) 帧；读取最近 H(C_nominal) 个已提交帧，当前块与 R 个预览帧临时参与注意力。",
+  "fsmn": "11 点卷积，左 5 帧已提交历史，右侧限于 C+R，边界补零。",
+  "frontend": "16 kHz，80 维 Hamming Fbank 25/10 ms，snip_edges，dither=0，LFR 7/6 后 CMVN，560 维，每帧 60 ms。",
+  "training": "seed=20261125；每轮 2197 步；8 卡，每卡 8 句、累积 2；同 C 分层组批；R 每 300 微批各 100。BF16 autocast，纯整句 CTC sum / sum(target_len+1)，blank=0，zero_infinity=False。AdamW (0.9,0.98), eps=1e-8, wd=0.01，梯度裁剪 5。",
+  "stage1": "官方 SenseVoiceSmall 初始化，去掉 embed.weight，916 张量。E1–21 语速 0.9/1.0/1.1，LFR 前两条频带宽 0..15、两条时域宽 0..min(50,T//20)，E22–24 原速无遮蔽。1000 步线性预热至 1e-4，余弦至 5e-6，共 52728 步。",
+  "stage2": "载入本次 stage1/best_streaming_ctc.pt，新建 AdamW，epoch_idx 24..31，17576 步。原速无遮蔽，前 300 步 5e-6 到 2e-5，余弦至 1e-6。采样分别直接调用 v3_data.schedule 与 polish_config.rights。",
+  "selection": "dev-clean/other 的 C=5,11,16 × R=0,1,2 共18格等权均值。主线 e8/16/21/24 + avg_cooldown/avg_top3；精修 e26/28/30/32 + avg_tail3/avg_top3/avg_with_e24 + 本次主线胜者保底。",
+  "inference_entry": "exp/v31_left_history/product.py (load_product, online_mode)",
+  "evaluation": "原 dev.py、test_eval.audio/replay/summarize。test clean/other 5559 句、36 个 WER 格；两子集前 20/200 句配对实测 9 档。官方离线 WER 3.216%/7.269%，同口径离线延迟未测。"
+}
