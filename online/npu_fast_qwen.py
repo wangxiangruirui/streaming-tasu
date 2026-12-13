@@ -308,10 +308,10 @@ class FastQwenEngine(nn.Module):
         dummy_prefix = torch.zeros((16, int(self.cfg.hidden_size)), dtype=self.dtype, device=self.device)
         _ = self.prefill(dummy_prefix, broadcast_batch=self.max_batch_size)
         if warmup_rescore:
-            try:
-                _ = self.score_candidates_shared_prefix(dummy_prefix, ["a", "a b"])
-            except Exception:
-                pass
+            _ = self.score_candidates_shared_prefix(
+                dummy_prefix,
+                ["a", "a b", "a b c", "a b c d", "a b c d e", "a b c d e f"],
+            )
         if self.is_npu:
             torch.npu.synchronize()
         self.compile_ms = (time.perf_counter() - t0) * 1000.0
@@ -916,8 +916,10 @@ class FastQwenEngine(nn.Module):
             k_suf = k_suf.view(batch_size, max_suffix, self.num_kv_heads, self.head_dim).transpose(1, 2)
             v_suf = v_suf.view(batch_size, max_suffix, self.num_kv_heads, self.head_dim).transpose(1, 2)
 
-            q = self._rotary(q, cos, sin)
-            k_suf = self._rotary(k_suf, cos, sin)
+            # Use elementwise RoPE for multi-candidate BNSD batches because CANN's
+            # aclnnRotaryPositionEmbedding rejects large B * N in BNSD layout (DoRotateHalfTiling).
+            q = _apply_rotary_ref(q, cos, sin)
+            k_suf = _apply_rotary_ref(k_suf, cos, sin)
 
             k_pre = self.k_caches[idx][:1, :, :prefix_len, :].expand(batch_size, -1, -1, -1)
             v_pre = self.v_caches[idx][:1, :, :prefix_len, :].expand(batch_size, -1, -1, -1)
