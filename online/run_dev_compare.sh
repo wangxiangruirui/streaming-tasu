@@ -19,7 +19,7 @@ IFS=, read -ra selected <<< "$configs"
 seen=,
 for tag in "${selected[@]}"; do
     case "$tag" in
-        hf-beam4|beam4|beam2|beam1|budget|loop-guard|guards|agreement|compact|shared-prefix|audit-compact|audit-shared-prefix|fast-beam2|fast-beam1|spec-beam1|ctc-rescore|spec-vad12|stable-top2) ;;
+        hf-beam4|beam4|beam2|beam1|budget|loop-guard|guards|agreement|compact|shared-prefix|audit-compact|audit-shared-prefix|fast-beam4|fast-beam2|fast-beam1|spec-beam1|ctc-rescore|spec-vad12|stable-top2) ;;
         *)
             printf 'Unknown configuration: %s\n' "$tag" >&2
             exit 2
@@ -119,6 +119,7 @@ for tag in "${selected[@]}"; do
         compact) decode "$tag" --llm-engine fused-ge --llm-attn sdpa --qwen-beams 4 --scoring-mode compact ;;
         shared-prefix) decode "$tag" --llm-engine fused-ge --llm-attn sdpa --qwen-beams 4 --scoring-mode shared-prefix ;;
         audit-compact|audit-shared-prefix) decode "$tag" --llm-engine fused-ge --llm-attn sdpa --qwen-beams 4 --scoring-mode "$tag" ;;
+        fast-beam4) decode "$tag" --llm-engine fused-ge --llm-attn sdpa --qwen-beams 4 --generation-guards --scoring-mode shared-prefix --agree-fast-path ;;
         fast-beam2) decode "$tag" --llm-engine fused-ge --llm-attn sdpa --qwen-beams 2 --generation-guards --scoring-mode shared-prefix --agree-fast-path ;;
         fast-beam1) decode "$tag" --llm-engine fused-ge --llm-attn sdpa --qwen-beams 1 --generation-guards --scoring-mode shared-prefix --agree-fast-path ;;
         spec-beam1) decode "$tag" --llm-engine fused-ge --llm-attn sdpa --qwen-beams 1 --ctc-speculative --generation-guards --scoring-mode shared-prefix --agree-fast-path ;;
