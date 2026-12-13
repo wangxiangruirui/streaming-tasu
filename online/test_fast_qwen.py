@@ -221,7 +221,7 @@ class FastQwenEngineTest(unittest.TestCase):
                 "final_decode_ms": 220.0, "text": "hello world",
             },
         ]
-        annotations = {"utt1": (32000, [("hello", 800.0), ("world", 1800.0)])}
+        annotations = {"utt1": ([("hello", 800.0), ("world", 1800.0)], 32000)}
         report = score_online_metrics(events, annotations, replay="paced")
         wl = report["word_latency"]
         self.assertEqual(wl["aligned_reference_words"], 2)
@@ -232,7 +232,7 @@ class FastQwenEngineTest(unittest.TestCase):
         # hello end=800 -> preview visible=1100 (+300), stable visible=2150 (+1350)
         # world end=1800 -> preview visible=2150 (+350)
         self.assertEqual(wl["preview_word_visible_minus_reference_end_ms"]["n"], 2)
-        self.assertAlmostEqual(wl["preview_word_visible_minus_reference_end_ms"]["mean"], 325.0)
+        self.assertAlmostEqual(wl["preview_word_visible_minus_reference_end_ms"]["p50"], 325.0)
         self.assertEqual(wl["stable_word_visible_minus_reference_end_ms"]["n"], 1)
         self.assertAlmostEqual(wl["stable_word_visible_minus_reference_end_ms"]["p50"], 1350.0)
         self.assertAlmostEqual(wl["stable_word_audio_ready_minus_reference_end_ms"]["p50"], 1200.0)
