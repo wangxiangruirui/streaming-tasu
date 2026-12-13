@@ -172,7 +172,7 @@ class FastQwenEngine(nn.Module):
         min_val = torch.finfo(self.dtype).min
         tri = torch.full((self.max_cache_len, self.max_cache_len), min_val, dtype=self.dtype, device=self.device)
         self.decode_mask_table = torch.triu(tri, diagonal=1).contiguous()
-        self.pos_arange = torch.arange(self.max_cache_len, dtype=torch.long, device=self.device)
+        self._step_pos_buf = torch.zeros((self.max_batch_size,), dtype=torch.long, device=self.device)
 
         # Static KV cache buffers: [max_batch_size, num_kv_heads, max_cache_len, head_dim].
         self.k_caches = [
@@ -222,14 +222,12 @@ class FastQwenEngine(nn.Module):
         self,
         tok_ids: torch.Tensor,
         pos_1d: torch.Tensor,
-        cmask: torch.Tensor,
     ) -> torch.Tensor:
         """Single-token autoregressive decode step for fixed batch size = self.max_batch_size.
 
         Args:
             tok_ids: [B, 1] int64 token IDs.
             pos_1d: [B] int64 cache position index (all entries equal to current position).
-            cmask: [B, 1, 1, max_cache_len] additive mask (0 for <= pos, -inf for > pos).
         Returns:
             logits: [B, vocab_size] in model dtype.
         """
@@ -237,6 +235,7 @@ class FastQwenEngine(nn.Module):
         h = self.embed_tokens(tok_ids)  # [B, 1, H]
         cos = self.cos_table.index_select(0, pos_1d).view(bs, 1, 1, self.head_dim)
         sin = self.sin_table.index_select(0, pos_1d).view(bs, 1, 1, self.head_dim)
+        cmask = self.decode_mask_table.index_select(0, pos_1d[:1]).view(1, 1, 1, self.max_cache_len)
 
         for idx in range(self.num_layers):
             residual = h
@@ -290,8 +289,8 @@ class FastQwenEngine(nn.Module):
         npu_backend = torchair.get_npu_backend(compiler_config=ge_cfg)
 
         @torch.compile(backend=npu_backend, dynamic=False, fullgraph=True)
-        def _compiled_step(tok_ids, pos_1d, cmask):
-            return self._decode_step_impl(tok_ids, pos_1d, cmask)
+        def _compiled_step(tok_ids, pos_1d):
+            return self._decode_step_impl(tok_ids, pos_1d)
 
         self.compiled_step_fn = _compiled_step
 
@@ -300,12 +299,8 @@ class FastQwenEngine(nn.Module):
         """Compile and warm up the static decode graph before serving utterances."""
         t0 = time.perf_counter()
         dummy_tok = torch.zeros((self.max_batch_size, 1), dtype=torch.long, device=self.device)
-        dummy_pos = torch.full((self.max_batch_size,), 1, dtype=torch.long, device=self.device)
-        dummy_mask = self.decode_mask_table.index_select(0, dummy_pos[:1]).view(
-            1, 1, 1, self.max_cache_len
-        ).expand(self.max_batch_size, 1, 1, self.max_cache_len)
-        step_fn = self.compiled_step_fn if self.compiled_step_fn is not None else self._decode_step_impl
-        _ = step_fn(dummy_tok, dummy_pos, dummy_mask)
+        _ = self._run_step(dummy_tok, 1)
+        _ = self._run_step(dummy_tok, 2)
         if self.is_npu:
             torch.npu.synchronize()
         self.compile_ms = (time.perf_counter() - t0) * 1000.0
@@ -393,13 +388,9 @@ class FastQwenEngine(nn.Module):
         return logits0
 
     def _run_step(self, tok_ids: torch.Tensor, pos: int) -> torch.Tensor:
-        bs = self.max_batch_size
-        pos_1d = self.pos_arange[pos : pos + 1].expand(bs)
-        cmask = self.decode_mask_table[pos : pos + 1].view(1, 1, 1, self.max_cache_len).expand(
-            bs, 1, 1, self.max_cache_len
-        )
+        self._step_pos_buf.fill_(pos)
         step_fn = self.compiled_step_fn if self.compiled_step_fn is not None else self._decode_step_impl
-        return step_fn(tok_ids, pos_1d, cmask)
+        return step_fn(tok_ids, self._step_pos_buf)
 
     def _reorder_caches(self, parent_indices: torch.Tensor, cur_len: int) -> None:
         bs = parent_indices.shape[0]
