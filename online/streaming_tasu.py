@@ -20,6 +20,7 @@ from ctc_stream import PosteriorStream
 from final_decoder import CandidateScorer
 from kenlm_fusion import KenLMFusion
 from live_endpoint import LiveEndpoint
+from npu_fast_qwen import FastQwenEngine
 from pcm_stream import PCMStream
 from subtitles import PartialTranscript
 
@@ -65,18 +66,54 @@ class FinalDecoder:
         self.device = device
         self.speech_compression = psd_with_compressed_blank
         self.merge_prompt = build_prompt_merged_embeds
-        self.score_text = CandidateScorer(score_candidates_llm, args.scoring_mode)
         self.trim_tail = tail_trim_candidate
         self.pick_candidate = pick_candidate
         self.budget_processor = PerSampleBudgetAndLoopProcessor
-        self.llm, self.projector, self.tokenizer = load_phase_b_model(args.ckpt_dir, device)
+        self.llm_attn = getattr(args, "llm_attn", "sdpa")
+        self.llm, self.projector, self.tokenizer = load_phase_b_model(
+            args.ckpt_dir, device, attn_implementation=self.llm_attn
+        )
         self.prompt = torch.tensor(self.tokenizer.encode(PROMPT_TEMPLATE.format(ASR_PROMPT_TEXT)), device=device)
         scores = json.loads(args.rescore_config.read_text(encoding="utf-8"))
         self.weights = scores["best"]["config"] if "best" in scores else scores
         self.beams = args.qwen_beams
         self.max_new_tokens = args.max_new_tokens
-        self.guards = args.generation_guards
+        self.dynamic_budget = bool(getattr(args, "generation_guards", False) or getattr(args, "dynamic_budget", False))
+        self.loop_guard = bool(getattr(args, "generation_guards", False) or getattr(args, "loop_guard", False))
+        self.guards = self.dynamic_budget and self.loop_guard
         self.agree_fast_path = args.agree_fast_path
+        self.ctc_speculative = bool(getattr(args, "ctc_speculative", False))
+        self.ctc_rescore_only = bool(getattr(args, "ctc_rescore_only", False))
+        self.ctc_rescore_topk = int(getattr(args, "ctc_rescore_topk", 8))
+
+        requested_engine = getattr(args, "llm_engine", "fused-ge")
+        if self.ctc_rescore_only and requested_engine == "fused-ge":
+            requested_engine = "fused-eager"
+        if device.type != "npu" and requested_engine == "fused-ge":
+            requested_engine = "fused-eager"
+        self.llm_engine = requested_engine
+        self.fast_engine: FastQwenEngine | None = None
+        if requested_engine in ("fused-eager", "fused-ge"):
+            cache_len = int(getattr(args, "static_cache_len", 1024))
+            compile_graph = (requested_engine == "fused-ge") and (not self.ctc_rescore_only)
+            self.fast_engine = FastQwenEngine(
+                self.llm,
+                self.tokenizer,
+                max_batch_size=1 if self.ctc_rescore_only else self.beams,
+                max_cache_len=cache_len,
+                compile_graph=compile_graph,
+            )
+            if compile_graph:
+                compile_ms = self.fast_engine.warmup()
+                print(
+                    f"[FastQwenEngine] engine={requested_engine} attn={self.llm_attn} "
+                    f"beams={self.beams} cache={cache_len} warmup_ms={compile_ms:.1f}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+        shared_fn = self.fast_engine.score_candidates_shared_prefix if self.fast_engine is not None else None
+        self.score_text = CandidateScorer(score_candidates_llm, args.scoring_mode, shared_prefix_fn=shared_fn)
 
     def _embeddings(self, log_probs):
         frame_probs = torch.from_numpy(log_probs).to(self.device).exp().unsqueeze(0)
@@ -94,7 +131,7 @@ class FinalDecoder:
         text_ids = self.tokenizer.encode(ctc_text, add_special_tokens=False)
         text = self.llm.get_input_embeddings()(torch.tensor(text_ids, dtype=torch.long, device=self.device))
         seq = torch.cat((prefix, text), dim=0)
-        scores = self.llm(inputs_embeds=seq[None], use_cache=False).logits[0, -1].float()
+        scores = self.llm(inputs_embeds=seq[None], use_cache=False, logits_to_keep=1).logits[0, -1].float()
         probabilities = scores.softmax(-1)
         result = {"eos_probability": float(probabilities[self.tokenizer.eos_token_id].item())}
         wait_id = getattr(self.tokenizer, "tasu_wait_token_id", None)
@@ -106,38 +143,150 @@ class FinalDecoder:
         started = time.perf_counter()
         embeds, mask, prefixes = self._embeddings(log_probs)
         prefill_input_ms = (time.perf_counter() - started) * 1000
-        options = {}
-        limit = self.max_new_tokens
         wait_id = getattr(self.tokenizer, "tasu_wait_token_id", None)
-        if self.guards:
+        top_ctc = pieces.decode(beams[0][0])
+
+        # Mode A: CTC N-best single-forward LLM rescoring (zero autoregressive decode).
+        if self.ctc_rescore_only:
+            started_rr = time.perf_counter()
+            pool = {}
+
+            def add_ctc(text, source):
+                text = " ".join(text.split())
+                pool.setdefault(text, {"text": text, "source": source, "words": len(text.split())})
+
+            add_ctc(greedy_text, "ctc_greedy")
+            for i, (ids, _) in enumerate(beams[:self.ctc_rescore_topk]):
+                add_ctc(pieces.decode(ids), f"ctc_beam_{i}")
+            candidates = list(pool.values())
+            timings = {
+                "prepare_prompt_ms": round(prefill_input_ms, 3),
+                "generate_ms": 0.0,
+                "generation_budget": 0,
+                "qwen_ctc_top1_agree": False,
+                "qwen_unique_text_candidates": 0,
+                "ctc_rescore_only": True,
+                "candidate_pool_size": len(candidates),
+            }
+            if len(candidates) == 1:
+                return {
+                    "text": candidates[0]["text"],
+                    "source": candidates[0]["source"],
+                    "qwen_top": "",
+                    "rerank_ms": 0.0,
+                    **timings,
+                }
+            scores, lengths = self.score_text(
+                self.llm, self.tokenizer, prefixes[0], list(pool), self.device,
+            )
+            acoustic = torch.from_numpy(log_probs)
+            for candidate, score, length in zip(candidates, scores, lengths):
+                ids = pieces.encode(candidate["text"])
+                if not ids:
+                    ctc = float(acoustic[:, 0].sum())
+                elif len(ids) > len(acoustic):
+                    ctc = float("-inf")
+                else:
+                    ctc = float(-F.ctc_loss(
+                        acoustic[:, None], torch.tensor(ids), torch.tensor([len(acoustic)]),
+                        torch.tensor([len(ids)]), blank=0, reduction="sum", zero_infinity=False,
+                    ))
+                candidate.update(ctc_logp=ctc, llm_logp=score, llm_len=length)
+            selected = self.pick_candidate(
+                {"frames": len(acoustic), "candidates": candidates}, self.weights,
+            )
+            if self.score_text.last_audit is not None:
+                audit = dict(self.score_text.last_audit)
+                alternate = [dict(candidate, llm_logp=score)
+                             for candidate, score in zip(candidates, audit.pop("alternate_scores"))]
+                alternative = self.pick_candidate({"frames": len(acoustic), "candidates": alternate}, self.weights)
+                audit["same_final_text"] = alternative["text"] == selected["text"]
+                audit["same_final_source"] = alternative["source"] == selected["source"]
+                timings["scoring_audit"] = audit
+            return {
+                "text": selected["text"],
+                "source": selected["source"],
+                "qwen_top": "",
+                "rerank_ms": round((time.perf_counter() - started_rr) * 1000, 3),
+                **timings,
+            }
+
+        # Mode B: Qwen generation (fast fused-ge / fused-eager / CTC-speculative / HF generate).
+        limit = self.max_new_tokens
+        if self.dynamic_budget:
             acoustic_tokens = len(self.tokenizer.encode(greedy_text, add_special_tokens=False))
             limit = min(limit, max(12, math.ceil(1.4 * acoustic_tokens + 12)))
-            guard = self.budget_processor(None, self.beams, self.tokenizer.eos_token_id,
-                                          enable_loop_guard=True, wait_token_id=wait_id)
-            options["logits_processor"] = LogitsProcessorList([guard])
+
         started = time.perf_counter()
-        stop_ids = self.tokenizer.eos_token_id
-        if wait_id is not None:
-            stop_ids = [stop_ids, wait_id]
-        generated = self.llm.generate(
-            inputs_embeds=embeds, attention_mask=mask, do_sample=False, min_length=0,
-            num_beams=self.beams, num_return_sequences=self.beams, length_penalty=1.0,
-            max_new_tokens=limit, bos_token_id=self.tokenizer.bos_token_id,
-            eos_token_id=stop_ids, pad_token_id=self.tokenizer.pad_token_id,
-            **options,
-        )
-        qwen = self.tokenizer.batch_decode(generated, skip_special_tokens=True)
+        gen_stats = {}
+        beam_lengths: list[int] = []
+        last_greedy_token: int | None = None
+
+        if self.fast_engine is not None:
+            if self.ctc_speculative:
+                draft_ids = self.tokenizer.encode(top_ctc, add_special_tokens=False) if top_ctc else []
+                seqs, gen_stats = self.fast_engine.generate_speculative(
+                    prefixes[0],
+                    draft_ids,
+                    max_new_tokens=limit,
+                    eos_token_id=self.tokenizer.eos_token_id,
+                    wait_token_id=wait_id,
+                    enable_loop_guard=self.loop_guard,
+                )
+            else:
+                seqs, gen_stats = self.fast_engine.generate(
+                    prefixes[0],
+                    num_beams=self.beams,
+                    max_new_tokens=limit,
+                    eos_token_id=self.tokenizer.eos_token_id,
+                    wait_token_id=wait_id,
+                    length_penalty=1.0,
+                    enable_loop_guard=self.loop_guard,
+                )
+            beam_lengths = [len(s) for s in seqs]
+            if seqs and seqs[0]:
+                last_greedy_token = int(seqs[0][-1])
+            qwen = self.tokenizer.batch_decode(seqs, skip_special_tokens=True)
+        else:
+            options = {}
+            if self.loop_guard:
+                guard = self.budget_processor(None, self.beams, self.tokenizer.eos_token_id,
+                                              enable_loop_guard=True, wait_token_id=wait_id)
+                options["logits_processor"] = LogitsProcessorList([guard])
+            stop_ids = self.tokenizer.eos_token_id
+            if wait_id is not None:
+                stop_ids = [stop_ids, wait_id]
+            generated = self.llm.generate(
+                inputs_embeds=embeds, attention_mask=mask, do_sample=False, min_length=0,
+                num_beams=self.beams, num_return_sequences=self.beams, length_penalty=1.0,
+                max_new_tokens=limit, bos_token_id=self.tokenizer.bos_token_id,
+                eos_token_id=stop_ids, pad_token_id=self.tokenizer.pad_token_id,
+                **options,
+            )
+            pad_id = self.tokenizer.pad_token_id
+            stop_set = {self.tokenizer.eos_token_id} | ({wait_id} if wait_id is not None else set())
+            for row in generated.tolist():
+                # Length up to first terminator (inclusive) for diagnosing slow beam tails.
+                end_idx = next((idx + 1 for idx, t in enumerate(row) if t in stop_set), len(row))
+                beam_lengths.append(end_idx)
+            if generated.numel():
+                last_greedy_token = int(generated[0, -1])
+            qwen = self.tokenizer.batch_decode(generated, skip_special_tokens=True)
+
         generate_ms = (time.perf_counter() - started) * 1000
-        top_ctc = pieces.decode(beams[0][0])
         ctc_normalized = pieces.normalize(top_ctc)
         agreement = bool(ctc_normalized) and pieces.normalize(qwen[0]) == ctc_normalized
-        timings = {"prepare_prompt_ms": round(prefill_input_ms, 3),
-                   "generate_ms": round(generate_ms, 3), "generation_budget": limit,
-                   "qwen_ctc_top1_agree": agreement,
-                   "qwen_unique_text_candidates": len({" ".join(text.split()) for text in qwen})}
-        if wait_id is not None and self.beams == 1:
-            last_token = int(generated[0, -1])
-            timings["qwen_greedy_stop"] = {wait_id: "wait", self.tokenizer.eos_token_id: "eos"}.get(last_token)
+        timings = {
+            "prepare_prompt_ms": round(prefill_input_ms, 3),
+            "generate_ms": round(generate_ms, 3),
+            "generation_budget": limit,
+            "qwen_beam_lengths": beam_lengths,
+            "qwen_ctc_top1_agree": agreement,
+            "qwen_unique_text_candidates": len({" ".join(text.split()) for text in qwen}),
+            **gen_stats,
+        }
+        if wait_id is not None and self.beams == 1 and last_greedy_token is not None:
+            timings["qwen_greedy_stop"] = {wait_id: "wait", self.tokenizer.eos_token_id: "eos"}.get(last_greedy_token)
         if self.agree_fast_path and agreement:
             return {"text": qwen[0].strip(), "source": "qwen_ctc_agreement", "qwen_top": qwen[0],
                     "rerank_ms": 0.0, **timings}
@@ -158,6 +307,7 @@ class FinalDecoder:
             if trimmed:
                 add(trimmed, f"qwen_trimmed_{i}")
         candidates = list(pool.values())
+        timings["candidate_pool_size"] = len(candidates)
         scores, lengths = self.score_text(
             self.llm, self.tokenizer, prefixes[0], list(pool), self.device,
         )
@@ -230,7 +380,9 @@ class StreamingSession:
                 fusion=self.fusion, retain_probabilities=False,
             )
         self.pending_features = None
-        self.partial_transcript = PartialTranscript()
+        self.partial_transcript = PartialTranscript(
+            confirm_blocks=getattr(self.args, "stable_confirm_blocks", 2)
+        )
         self.last_probe = None
 
     def _encode(self, pcm, final):
@@ -270,9 +422,10 @@ class StreamingSession:
         }
 
     def _partials(self, log_probs, *, probe=False):
+        top_k = max(1, int(getattr(self.args, "stable_candidates", 3)))
         for start in range(0, len(log_probs), self.args.chunk):
             frame_tokens = self._advance(log_probs[start:start + self.args.chunk])
-            candidates = [self.pieces.decode(ids) for ids, _ in self.preview_posterior.nbest()[:3]]
+            candidates = [self.pieces.decode(ids) for ids, _ in self.preview_posterior.nbest()[:top_k]]
             subtitle = self.partial_transcript.update(candidates)
             if getattr(self.args, "ctc_timing_trace", False):
                 subtitle["ctc_frame_token_ids"] = frame_tokens.tolist()
@@ -450,8 +603,20 @@ def replay_wave(stream, session, row, wave):
     cuts = row.get("endpoint_samples", [])
     if any(type(cut) is not int or not 0 < cut < len(wave) for cut in cuts) or cuts != sorted(set(cuts)):
         raise ValueError(f"{row['key']}: endpoint_samples must be increasing interior sample indexes")
-    if cuts and args.check_reference:
+    use_segment_policy = bool(getattr(args, "segment_vad", False) or getattr(args, "segment_max_s", None) is not None)
+    if (cuts or use_segment_policy) and args.check_reference:
         raise ValueError("Reference parity checks require an unsplit utterance")
+    if cuts and use_segment_policy:
+        raise ValueError("Cannot combine manifest endpoint_samples with --segment-vad / --segment-max-s")
+    detector = None
+    if use_segment_policy:
+        max_s = args.segment_max_s if args.segment_max_s is not None else args.max_live_segment_s
+        detector = LiveEndpoint(
+            round(max_s * SAMPLE_RATE),
+            vad=bool(args.segment_vad),
+            speech_threshold_dbfs=args.vad_threshold_dbfs,
+            silence_frames=math.ceil(args.vad_silence_ms / 20),
+        )
     first = args.packet_samples or (880 + STRIDE * (args.chunk + args.right - 1))
     packet_size = args.packet_samples or STRIDE * args.chunk
     ends = sorted(set(range(first, len(wave), packet_size)).union(cuts, [len(wave)]))
@@ -462,8 +627,13 @@ def replay_wave(stream, session, row, wave):
             wait = end / SAMPLE_RATE - (time.perf_counter() - session.started)
             if wait > 0:
                 time.sleep(wait)
-        boundary = end if end in cut_samples else None
-        for event in session.accept(wave[start:end], is_final=end == len(wave), endpoint_sample=boundary):
+        is_last = end == len(wave)
+        if detector is not None:
+            events = consume_live_samples(session, detector, wave[start:end], is_final=is_last)
+        else:
+            boundary = end if end in cut_samples else None
+            events = session.accept(wave[start:end], is_final=is_last, endpoint_sample=boundary)
+        for event in events:
             write_event(stream, row["key"], event)
         start = end
     if args.check_reference:
@@ -533,9 +703,30 @@ def main():
     parser.add_argument("--rescore-config", type=Path)
     parser.add_argument("--qwen-beams", type=int, default=4)
     parser.add_argument("--max-new-tokens", type=int, default=200)
-    parser.add_argument("--generation-guards", action="store_true")
+    parser.add_argument("--llm-attn", choices=("sdpa", "eager"), default="sdpa")
+    parser.add_argument("--llm-engine", choices=FastQwenEngine.engines, default="fused-ge")
+    parser.add_argument("--static-cache-len", type=int, default=1024)
+    parser.add_argument("--generation-guards", action="store_true",
+                        help="Enable both dynamic token budget and loop guard")
+    parser.add_argument("--dynamic-budget", action="store_true",
+                        help="Cap Qwen max_new_tokens from CTC greedy length (without loop guard)")
+    parser.add_argument("--loop-guard", action="store_true",
+                        help="Enable short/long-period repetition loop guard (without dynamic budget)")
     parser.add_argument("--agree-fast-path", action="store_true")
+    parser.add_argument("--ctc-speculative", action="store_true",
+                        help="Lossless CTC-draft parallel verification + GE continuation (requires --qwen-beams 1)")
+    parser.add_argument("--ctc-rescore-only", action="store_true",
+                        help="Skip Qwen generation and rescore CTC N-best in one forward pass")
+    parser.add_argument("--ctc-rescore-topk", type=int, default=8)
     parser.add_argument("--scoring-mode", choices=CandidateScorer.modes, default="reference")
+    parser.add_argument("--segment-vad", action="store_true",
+                        help="Apply energy-based VAD silence cuts during manifest replay")
+    parser.add_argument("--segment-max-s", type=float,
+                        help="Cap segment duration in seconds during manifest replay")
+    parser.add_argument("--stable-candidates", type=int, default=3,
+                        help="Number of top CTC candidates required to agree for stable subtitles")
+    parser.add_argument("--stable-confirm-blocks", type=int, default=2,
+                        help="Consecutive blocks required to confirm stable subtitle words")
     parser.add_argument("--kenlm", type=Path, help="Use this language model for partial subtitles")
     parser.add_argument("--kenlm-weight", type=float, default=0.2)
     parser.add_argument("--kenlm-word-bonus", type=float, default=0.)
@@ -549,8 +740,19 @@ def main():
     parser.add_argument("--pace", action="store_true", help="Follow the waveform clock during replay")
     parser.add_argument("--ctc-timing-trace", action="store_true", help="Record per-block greedy CTC frame IDs")
     args = parser.parse_args()
-    if min(args.chunk, args.qwen_beams, args.max_new_tokens) < 1 or args.right < 0:
-        parser.error("Chunk, beam and output lengths must be positive; right context may be zero")
+    if min(args.chunk, args.qwen_beams, args.max_new_tokens, args.static_cache_len,
+           args.ctc_rescore_topk, args.stable_candidates, args.stable_confirm_blocks) < 1 or args.right < 0:
+        parser.error("Chunk, beam, cache, topk, stability and output lengths must be positive; right context may be zero")
+    if args.ctc_speculative and args.ctc_rescore_only:
+        parser.error("--ctc-speculative and --ctc-rescore-only are mutually exclusive")
+    if args.ctc_speculative and args.qwen_beams != 1:
+        parser.error("--ctc-speculative requires --qwen-beams 1")
+    if args.ctc_speculative and args.llm_engine == "hf":
+        parser.error("--ctc-speculative requires --llm-engine fused-ge or fused-eager")
+    if args.segment_max_s is not None and (not math.isfinite(args.segment_max_s) or args.segment_max_s < 0.02):
+        parser.error("--segment-max-s must be at least 0.02 seconds")
+    if (args.segment_vad or args.segment_max_s is not None) and args.stdin_pcm:
+        parser.error("Use --live-vad / --max-live-segment-s for stdin PCM input")
     if args.packet_samples is not None and args.packet_samples < 1:
         parser.error("Packet size must be positive")
     if not 0 <= args.shard_id < args.num_shards or (args.limit is not None and args.limit < 1):

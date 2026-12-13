@@ -115,7 +115,7 @@ def event_paced(events, replay):
     return explicit if explicit is not None else recorded
 
 
-def score(events, annotations, replay="auto"):
+def score(events, annotations, replay="auto", max_sample_diff=0):
     utterances = defaultdict(list)
     for event in events:
         if event.get("type") in EVENTS:
@@ -139,9 +139,13 @@ def score(events, annotations, replay="auto"):
         annotation, expected_samples = annotations.get(uid, ([], None))
         eof_events = [e for e in turns if e["type"] == "final" and e.get("reason") == "audio_eos"]
         observed_samples = eof_events[-1].get("audio_samples") if eof_events else None
-        if expected_samples is not None and observed_samples is not None and expected_samples != observed_samples:
-            annotation = []
-            counts["annotation_sample_mismatches"] += 1
+        if expected_samples is not None and observed_samples is not None:
+            sample_diff = abs(expected_samples - observed_samples)
+            if sample_diff > max_sample_diff:
+                annotation = []
+                counts["annotation_sample_mismatches"] += 1
+            elif sample_diff > 0:
+                counts["annotation_sample_tolerance_matches"] += 1
         if annotation:
             counts["aligned_utterances"] += 1
         ref, word_ends = zip(*annotation) if annotation else ((), ())
@@ -273,7 +277,8 @@ def score(events, annotations, replay="auto"):
             "paced_utterances", "unpaced_utterances", "unknown_pacing_utterances",
             "utterances_with_nonempty_partial", "utterances_with_final", "unfinished_segments",
             "partial_events", "final_events", "audio_eos_finals", "aligned_utterances",
-            "annotation_sample_mismatches")},
+            "annotation_sample_mismatches", "annotation_sample_tolerance_matches")},
+        "max_sample_diff": max_sample_diff,
         "first_nonempty_partial": summaries(
             "first_partial_session_elapsed_ms", "first_partial_audio_consumed_ms",
             "first_partial_audio_ready_to_visible_ms"),
@@ -324,10 +329,13 @@ def main():
     parser.add_argument("--events", type=Path, required=True)
     parser.add_argument("--annotations", type=Path, help="Optional word-alignment JSON Lines")
     parser.add_argument("--replay", choices=("auto", "paced", "unpaced"), default="auto")
+    parser.add_argument("--max-sample-diff", type=int, default=0)
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
+    if args.max_sample_diff < 0:
+        parser.error("--max-sample-diff must be >= 0")
     annotations = load_annotations(args.annotations) if args.annotations else {}
-    result = score(read_jsonl(args.events), annotations, args.replay)
+    result = score(read_jsonl(args.events), annotations, args.replay, max_sample_diff=args.max_sample_diff)
     encoded = json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
     if args.output:
         args.output.write_text(encoded, encoding="utf-8")

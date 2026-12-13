@@ -3,11 +3,12 @@ set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd -P)
 repro=$(dirname "$(dirname "$root")")/tasu-reproduction
-ckpt=${1:?Usage: run_dev_compare.sh CHECKPOINT RESCORE_CONFIG [LIMIT] [DEV_SPLIT] [CONFIGS]}
+ckpt=${1:?Usage: run_dev_compare.sh CHECKPOINT RESCORE_CONFIG [LIMIT] [DEV_SPLIT] [CONFIGS] [EXTRA_FLAGS]}
 config=${2:?Missing rescore config}
 limit=${3:-32}
 split=${4:-dev-clean}
-configs=${5:-beam4,beam2,beam1,guards,agreement}
+configs=${5:-hf-beam4,beam4,beam2,beam1,budget,loop-guard,guards,agreement,compact,shared-prefix,fast-beam2,fast-beam1,spec-beam1,ctc-rescore}
+extra_flags=${6:-}
 case "$split" in dev-clean|dev-other) ;; *) exit 2 ;; esac
 [[ "$limit" =~ ^[1-9][0-9]*$ ]]
 if [[ "$configs" == ,* || "$configs" == *, || "$configs" == *,,* ]]; then
@@ -17,9 +18,12 @@ fi
 IFS=, read -ra selected <<< "$configs"
 seen=,
 for tag in "${selected[@]}"; do
-    case "$tag" in beam4|beam2|beam1|guards|agreement|audit-compact|audit-shared-prefix) ;; *)
-        printf 'Unknown configuration: %s\n' "$tag" >&2
-        exit 2
+    case "$tag" in
+        hf-beam4|beam4|beam2|beam1|budget|loop-guard|guards|agreement|compact|shared-prefix|audit-compact|audit-shared-prefix|fast-beam2|fast-beam1|spec-beam1|ctc-rescore|spec-vad12|stable-top2) ;;
+        *)
+            printf 'Unknown configuration: %s\n' "$tag" >&2
+            exit 2
+            ;;
     esac
     if [[ "$seen" == *,"$tag",* ]]; then
         printf 'Repeated configuration: %s\n' "$tag" >&2
@@ -27,37 +31,55 @@ for tag in "${selected[@]}"; do
     fi
     seen+="$tag,"
 done
+
 run=$(mktemp -d "$root/online/dev-compare.XXXXXX")
 export OMP_NUM_THREADS=1 TOKENIZERS_PARALLELISM=false PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
-printf 'Online comparison output %s\n' "$run"
+printf 'Online comparison output %s (split=%s limit=%s pace=%s)\n' "$run" "$split" "$limit" "${PACE:-0}"
 head -n "$limit" "$root/phase-a/data/$split/multitask.jsonl" > "$run/manifest.jsonl"
 cd "$root"
+
+pace_args=()
+if [[ "${PACE:-0}" == "1" ]]; then
+    pace_args+=(--pace)
+fi
+extra_arr=()
+if [[ -n "$extra_flags" ]]; then
+    read -ra extra_arr <<< "$extra_flags"
+fi
 
 decode() {
     local tag=$1
     shift
+    printf '\n=== [%s] running ===\n' "$tag"
     python online/streaming_tasu.py --manifest "$run/manifest.jsonl" --output "$run/$tag.jsonl" \
-        --ckpt-dir "$ckpt" --rescore-config "$config" "$@"
+        --ckpt-dir "$ckpt" --rescore-config "$config" "${pace_args[@]}" "${extra_arr[@]}" "$@"
     python online/eval_online_metrics.py --events "$run/$tag.jsonl" --output "$run/$tag.metrics.json"
     python - "$run/manifest.jsonl" "$run/$tag.jsonl" "$run/$tag.hyp.tsv" "$tag" <<'PY'
 import json
 import sys
+from collections import defaultdict
 from pathlib import Path
 
 manifest, transcript, output = map(Path, sys.argv[1:4])
 tag = sys.argv[4]
 keys = [json.loads(line)["key"] for line in manifest.read_text().splitlines() if line.strip()]
-final = {}
+segments = defaultdict(list)
 audits = []
+allow_multi = tag in ("spec-vad12",)
 for line in transcript.read_text().splitlines():
     event = json.loads(line)
     if event["type"] != "final":
         continue
-    assert event["id"] not in final and event["reason"] == "audio_eos", event
-    final[event["id"]] = " ".join(event["text"].split())
+    if not allow_multi:
+        assert event["id"] not in segments and event["reason"] == "audio_eos", event
+    segments[event["id"]].append((event.get("segment", 0), " ".join(event["text"].split())))
     if "scoring_audit" in event:
         audits.append(event["scoring_audit"])
-assert len(set(keys)) == len(keys) and set(keys) == set(final), "Final transcript coverage changed"
+assert len(set(keys)) == len(keys) and set(keys) == set(segments), "Final transcript coverage changed"
+final = {}
+for key in keys:
+    parts = [text for _, text in sorted(segments[key]) if text]
+    final[key] = " ".join(parts)
 output.write_text("".join(f"{key}\t{final[key]}\n" for key in keys), encoding="utf-8")
 if tag.startswith("audit-"):
     sys.path.insert(0, str(Path.cwd() / "online"))
@@ -82,12 +104,107 @@ PY
 
 for tag in "${selected[@]}"; do
     case "$tag" in
-        beam4) decode "$tag" --qwen-beams 4 ;;
-        beam2) decode "$tag" --qwen-beams 2 ;;
-        beam1) decode "$tag" --qwen-beams 1 ;;
-        guards) decode "$tag" --qwen-beams 4 --generation-guards ;;
-        agreement) decode "$tag" --qwen-beams 4 --agree-fast-path ;;
-        audit-compact|audit-shared-prefix) decode "$tag" --qwen-beams 4 --scoring-mode "$tag" ;;
+        hf-beam4) decode "$tag" --llm-engine hf --llm-attn eager --qwen-beams 4 --scoring-mode reference ;;
+        beam4) decode "$tag" --llm-engine fused-ge --llm-attn sdpa --qwen-beams 4 --scoring-mode reference ;;
+        beam2) decode "$tag" --llm-engine fused-ge --llm-attn sdpa --qwen-beams 2 --scoring-mode reference ;;
+        beam1) decode "$tag" --llm-engine fused-ge --llm-attn sdpa --qwen-beams 1 --scoring-mode reference ;;
+        budget) decode "$tag" --llm-engine fused-ge --llm-attn sdpa --qwen-beams 4 --dynamic-budget --scoring-mode reference ;;
+        loop-guard) decode "$tag" --llm-engine fused-ge --llm-attn sdpa --qwen-beams 4 --loop-guard --scoring-mode reference ;;
+        guards) decode "$tag" --llm-engine fused-ge --llm-attn sdpa --qwen-beams 4 --generation-guards --scoring-mode reference ;;
+        agreement) decode "$tag" --llm-engine fused-ge --llm-attn sdpa --qwen-beams 4 --agree-fast-path --scoring-mode reference ;;
+        compact) decode "$tag" --llm-engine fused-ge --llm-attn sdpa --qwen-beams 4 --scoring-mode compact ;;
+        shared-prefix) decode "$tag" --llm-engine fused-ge --llm-attn sdpa --qwen-beams 4 --scoring-mode shared-prefix ;;
+        audit-compact|audit-shared-prefix) decode "$tag" --llm-engine fused-ge --llm-attn sdpa --qwen-beams 4 --scoring-mode "$tag" ;;
+        fast-beam2) decode "$tag" --llm-engine fused-ge --llm-attn sdpa --qwen-beams 2 --generation-guards --scoring-mode shared-prefix --agree-fast-path ;;
+        fast-beam1) decode "$tag" --llm-engine fused-ge --llm-attn sdpa --qwen-beams 1 --generation-guards --scoring-mode shared-prefix --agree-fast-path ;;
+        spec-beam1) decode "$tag" --llm-engine fused-ge --llm-attn sdpa --qwen-beams 1 --ctc-speculative --generation-guards --scoring-mode shared-prefix --agree-fast-path ;;
+        ctc-rescore) decode "$tag" --llm-engine fused-eager --llm-attn sdpa --ctc-rescore-only --scoring-mode shared-prefix ;;
+        spec-vad12) decode "$tag" --llm-engine fused-ge --llm-attn sdpa --qwen-beams 1 --ctc-speculative --generation-guards --scoring-mode shared-prefix --agree-fast-path --segment-vad --segment-max-s 12 ;;
+        stable-top2) decode "$tag" --llm-engine fused-ge --llm-attn sdpa --qwen-beams 1 --ctc-speculative --generation-guards --scoring-mode shared-prefix --agree-fast-path --stable-candidates 2 --stable-confirm-blocks 1 ;;
     esac
 done
+
+python - "$run" "${selected[@]}" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path.cwd() / "online"))
+from eval_online_metrics import quantiles
+
+run = Path(sys.argv[1])
+tags = sys.argv[2:]
+rows = []
+for tag in tags:
+    wer = json.loads((run / f"{tag}.wer/summary.json").read_text(encoding="utf-8"))["wer"]["clean"]
+    metrics = json.loads((run / f"{tag}.metrics.json").read_text(encoding="utf-8"))
+    finals = [
+        json.loads(line)
+        for line in (run / f"{tag}.jsonl").read_text(encoding="utf-8").splitlines()
+        if '"type": "final"' in line or '"type":"final"' in line
+    ]
+    finals = [e for e in finals if e.get("type") == "final"]
+    gen_ms = [e["generate_ms"] for e in finals if "generate_ms" in e]
+    rr_ms = [e["rerank_ms"] for e in finals if "rerank_ms" in e]
+    fin_ms = [e["final_decode_ms"] for e in finals if "final_decode_ms" in e]
+    ms_per_step = [e["decode_ms_per_step"] for e in finals if e.get("decode_steps", 0) > 0 and "decode_ms_per_step" in e]
+    steps = [e["decode_steps"] for e in finals if "decode_steps" in e]
+    agree = [bool(e.get("qwen_ctc_top1_agree")) for e in finals]
+    spec_full = [bool(e["spec_full_accept"]) for e in finals if "spec_full_accept" in e]
+    spec_rate = [float(e["spec_accept_rate"]) for e in finals if "spec_accept_rate" in e]
+    max_beam_lens = [max(e["qwen_beam_lengths"]) for e in finals if e.get("qwen_beam_lengths")]
+
+    def q(vals, key):
+        s = quantiles(vals)
+        return s[key] if s else None
+
+    row = {
+        "tag": tag,
+        "wer_clean": round(wer["wer_percent"], 4),
+        "errors": wer["substitutions"] + wer["deletions"] + wer["insertions"],
+        "ref_words": wer["reference_words"],
+        "finals": len(finals),
+        "gen_p50_ms": q(gen_ms, "p50"),
+        "gen_p90_ms": q(gen_ms, "p90"),
+        "gen_p95_ms": q(gen_ms, "p95"),
+        "gen_max_ms": round(max(gen_ms), 1) if gen_ms else None,
+        "ms_per_step_p50": q(ms_per_step, "p50"),
+        "avg_decode_steps": round(sum(steps) / len(steps), 2) if steps else None,
+        "max_beam_len": max(max_beam_lens) if max_beam_lens else None,
+        "rerank_p50_ms": q(rr_ms, "p50"),
+        "rerank_p90_ms": q(rr_ms, "p90"),
+        "final_p50_ms": q(fin_ms, "p50"),
+        "final_p90_ms": q(fin_ms, "p90"),
+        "final_p95_ms": q(fin_ms, "p95"),
+        "final_max_ms": round(max(fin_ms), 1) if fin_ms else None,
+        "agree_rate": round(sum(agree) / len(agree), 4) if agree else None,
+        "spec_full_accept_rate": round(sum(spec_full) / len(spec_full), 4) if spec_full else None,
+        "spec_avg_accept_rate": round(sum(spec_rate) / len(spec_rate), 4) if spec_rate else None,
+        "normalized_erasure": round(metrics["stability"]["normalized_erasure"], 4)
+        if metrics["stability"]["normalized_erasure"] is not None else None,
+        "stable_revoked_words": metrics["stability"]["stable_revoked_words"],
+    }
+    rows.append(row)
+
+(run / "summary.json").write_text(json.dumps(rows, indent=2) + "\n", encoding="utf-8")
+
+header = "| tag | WER% | err | gen P50 | gen P95 | gen max | ms/tok P50 | avg steps | rr P50 | final P50 | final P95 | final max | spec_full |"
+sep = "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+lines = [header, sep]
+def fmt(v, suffix=""):
+    return "-" if v is None else f"{v}{suffix}"
+for r in rows:
+    lines.append(
+        f"| {r['tag']} | {r['wer_clean']:.4f}% | {r['errors']} | "
+        f"{fmt(r['gen_p50_ms'])} | {fmt(r['gen_p95_ms'])} | {fmt(r['gen_max_ms'])} | "
+        f"{fmt(r['ms_per_step_p50'])} | {fmt(r['avg_decode_steps'])} | "
+        f"{fmt(r['rerank_p50_ms'])} | {fmt(r['final_p50_ms'])} | {fmt(r['final_p95_ms'])} | "
+        f"{fmt(r['final_max_ms'])} | {fmt(r['spec_full_accept_rate'])} |"
+    )
+table = "\n".join(lines) + "\n"
+(run / "summary.md").write_text(table, encoding="utf-8")
+print("\n=== DEV COMPARE SUMMARY ===")
+print(table)
+PY
+
 printf 'DEV_COMPARE_DONE %s\n' "$run"

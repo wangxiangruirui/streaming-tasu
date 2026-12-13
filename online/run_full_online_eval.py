@@ -254,7 +254,8 @@ def evaluate_split(split, checkpoint, rescore, folder, args):
     metrics = folder / "online_metrics.json"
     subprocess.run([
         sys.executable, str(ONLINE / "eval_online_metrics.py"),
-        "--events", str(trace), "--annotations", str(args.annotations), "--output", str(metrics),
+        "--events", str(trace), "--annotations", str(args.annotations),
+        "--max-sample-diff", str(args.max_sample_diff), "--output", str(metrics),
     ], check=True)
     last_subword = folder / "last_subword_latency.json"
     latency = score_latency([trace], official, args, last_subword, len(keys))
@@ -270,7 +271,8 @@ def score_latency(traces, official, args, output, expected):
     subprocess.run([
         sys.executable, str(args.latency_script), "--events", *map(str, traces),
         "--annotations", str(args.annotations), "--tokens", str(TOKENS),
-        "--manifest", str(official), "--output", str(output),
+        "--manifest", str(official), "--max-sample-diff", str(args.max_sample_diff),
+        "--output", str(output),
     ], check=True)
     latency = json.loads(output.read_text(encoding="utf-8"))
     coverage = latency["coverage"]
@@ -315,7 +317,11 @@ def main():
     ap.add_argument("--num-npus", type=int, choices=range(1, 9), default=8)
     ap.add_argument("--latency-script", type=Path, default=ONLINE / "eval_last_subword.py")
     ap.add_argument("--pace", action="store_true", help="Replay on the audio clock for measured wall-clock latency")
+    ap.add_argument("--max-sample-diff", type=int, default=16,
+                    help="Allowed |trace_samples - alignment_samples| tolerance (16 samples = 1 ms at 16 kHz)")
     args = ap.parse_args()
+    if args.max_sample_diff < 0:
+        ap.error("--max-sample-diff must be >= 0")
     args.run_dir = args.run_dir.resolve()
     args.annotations = args.annotations.resolve()
     args.latency_script = args.latency_script.resolve()
@@ -336,7 +342,7 @@ def main():
         config = record_config(out, checkpoint, rescore, args)
         result = {
             "decode_config": config,
-            "annotations": {"path": str(args.annotations), "sha256": sha256(args.annotations)},
+            "annotations": {"path": str(args.annotations), "sha256": sha256(args.annotations), "max_sample_diff": args.max_sample_diff},
             "splits": {},
         }
         for split in SPLITS:
