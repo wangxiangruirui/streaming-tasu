@@ -1,14 +1,20 @@
 """CPU parity & correctness tests for FastQwenEngine (greedy, beam search, speculative, rescore)."""
 
+import json
+from pathlib import Path
+import tempfile
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 import torch
 import torch.nn.functional as F
 from transformers import Qwen2Config, Qwen2ForCausalLM
 
+from eval_online_metrics import score as score_online_metrics
 from final_decoder import score_candidates_shared_prefix
 from npu_fast_qwen import FastQwenEngine, banned_loop_tokens
+import run_full_online_eval
 from subtitles import PartialTranscript
 
 
@@ -192,6 +198,119 @@ class FastQwenEngineTest(unittest.TestCase):
         pt1 = PartialTranscript(confirm_blocks=1)
         ev = pt1.update(["hello world foo", "hello world bar"])
         self.assertEqual(ev["stable_text"], "hello world")
+
+    def test_eval_online_metrics_reports_stable_and_preview_word_latency(self):
+        events = [
+            {
+                "id": "utt1", "type": "partial", "segment": 0, "revision": 1,
+                "replay_paced": True, "audio_samples": 16000, "received_audio_samples": 16000,
+                "ready_audio_samples": 16000, "elapsed_ms": 1100.0,
+                "text": "hello", "stable_text": "", "stable_revoked_words": 0,
+            },
+            {
+                "id": "utt1", "type": "partial", "segment": 0, "revision": 2,
+                "replay_paced": True, "audio_samples": 32000, "received_audio_samples": 32000,
+                "ready_audio_samples": 32000, "elapsed_ms": 2150.0,
+                "text": "hello world", "stable_text": "hello", "stable_revoked_words": 0,
+            },
+            {
+                "id": "utt1", "type": "final", "segment": 0, "revision": 3,
+                "reason": "audio_eos", "replay_paced": True,
+                "audio_samples": 32000, "received_audio_samples": 32000,
+                "audio_eof_elapsed_ms": 2000.0, "elapsed_ms": 2350.0,
+                "final_decode_ms": 220.0, "text": "hello world",
+            },
+        ]
+        annotations = {"utt1": (32000, [("hello", 800.0), ("world", 1800.0)])}
+        report = score_online_metrics(events, annotations, replay="paced")
+        wl = report["word_latency"]
+        self.assertEqual(wl["aligned_reference_words"], 2)
+        self.assertEqual(wl["preview_matched_words"], 2)
+        self.assertAlmostEqual(wl["preview_word_coverage"], 1.0)
+        self.assertEqual(wl["stable_matched_words"], 1)
+        self.assertAlmostEqual(wl["stable_word_coverage"], 0.5)
+        # hello end=800 -> preview visible=1100 (+300), stable visible=2150 (+1350)
+        # world end=1800 -> preview visible=2150 (+350)
+        self.assertEqual(wl["preview_word_visible_minus_reference_end_ms"]["n"], 2)
+        self.assertAlmostEqual(wl["preview_word_visible_minus_reference_end_ms"]["mean"], 325.0)
+        self.assertEqual(wl["stable_word_visible_minus_reference_end_ms"]["n"], 1)
+        self.assertAlmostEqual(wl["stable_word_visible_minus_reference_end_ms"]["p50"], 1350.0)
+        self.assertAlmostEqual(wl["stable_word_audio_ready_minus_reference_end_ms"]["p50"], 1200.0)
+        self.assertAlmostEqual(report["finalization"]["audio_eof_received_to_final_ms"]["p50"], 350.0)
+
+    def test_full_online_eval_forwards_flags_and_fingerprints_fast_engine(self):
+        ap = run_full_online_eval.build_arg_parser()
+        args = ap.parse_args([
+            "--run-dir", "/tmp/run",
+            "--out-dir", "/tmp/out_fast",
+            "--annotations", "/tmp/ann.jsonl",
+            "--num-npus", "4",
+            "--qwen-beams", "1",
+            "--llm-engine", "fused-ge",
+            "--llm-attn", "sdpa",
+            "--generation-guards",
+            "--agree-fast-path",
+            "--scoring-mode", "shared-prefix",
+            "--ctc-speculative",
+            "--stable-candidates", "2",
+            "--stable-confirm-blocks", "1",
+            "--pace",
+        ])
+        cmd = run_full_online_eval.build_worker_command(
+            Path("/tmp/m.jsonl"), Path("/tmp/o.jsonl"), Path("/tmp/ckpt"), Path("/tmp/rescore.json"), 2, args
+        )
+        for flag in (
+            "--qwen-beams", "1", "--llm-engine", "fused-ge", "--llm-attn", "sdpa",
+            "--dynamic-budget", "--loop-guard", "--agree-fast-path",
+            "--scoring-mode", "shared-prefix", "--ctc-speculative",
+            "--stable-candidates", "2", "--stable-confirm-blocks", "1", "--pace",
+        ):
+            self.assertIn(flag, cmd)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ckpt = root / "best"
+            ckpt.mkdir()
+            (ckpt / "projector.pt").write_bytes(b"proj")
+            rescore = root / "rescore.json"
+            rescore.write_text("{}", encoding="utf-8")
+            acoustic = root / "acoustic.pt"
+            acoustic.write_bytes(b"ac")
+            tokens = root / "tokens.json"
+            tokens.write_text("[]", encoding="utf-8")
+            manifest = root / "m.jsonl"
+            manifest.write_text("", encoding="utf-8")
+            for rel in ("phase-b/eval_phase_b.py", "phase-b/blank_psd.py",
+                        "phase-a/eval_streaming.py", "phase-a/sweep_rescore.py"):
+                p = root / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("# stub\n", encoding="utf-8")
+            out = root / "out"
+            out.mkdir()
+            with mock.patch.multiple(
+                run_full_online_eval,
+                ROOT=root,
+                ACOUSTIC=acoustic,
+                TOKENS=tokens,
+                SPLITS={"test-clean": (manifest, manifest)},
+            ):
+                cfg = run_full_online_eval.record_config(out, ckpt, rescore, args)
+                self.assertEqual(cfg["schema"], 2)
+                self.assertEqual(cfg["qwen_beams"], 1)
+                self.assertTrue(cfg["ctc_speculative"])
+                self.assertTrue(cfg["agree_fast_path"])
+                self.assertTrue(cfg["dynamic_budget"])
+                self.assertTrue(cfg["loop_guard"])
+                self.assertEqual(cfg["scoring_mode"], "shared-prefix")
+                self.assertIn(str(run_full_online_eval.ONLINE / "npu_fast_qwen.py"), cfg["input_sha256"])
+
+                # Changing any decode flag must be rejected to protect an existing output directory.
+                args_changed = ap.parse_args([
+                    "--run-dir", "/tmp/run", "--annotations", "/tmp/ann.jsonl",
+                    "--num-npus", "4", "--qwen-beams", "2",
+                ])
+                with self.assertRaises(ValueError):
+                    run_full_online_eval.record_config(out, ckpt, rescore, args_changed)
 
 
 if __name__ == "__main__":

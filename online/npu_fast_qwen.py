@@ -295,16 +295,29 @@ class FastQwenEngine(nn.Module):
         self.compiled_step_fn = _compiled_step
 
     @torch.inference_mode()
-    def warmup(self) -> float:
-        """Compile and warm up the static decode graph before serving utterances."""
+    def warmup(self, *, warmup_rescore: bool = True) -> float:
+        """Compile static decode graph and warm up prefill/rescore NPU kernels before serving."""
         t0 = time.perf_counter()
         dummy_tok = torch.zeros((self.max_batch_size, 1), dtype=torch.long, device=self.device)
-        _ = self._run_step(dummy_tok, 1)
-        _ = self._run_step(dummy_tok, 2)
+        if self.compiled_step_fn is not None:
+            _ = self._run_step(dummy_tok, 1)
+            _ = self._run_step(dummy_tok, 2)
+        else:
+            _ = self._run_step(dummy_tok, 1)
+        # Warm up fused prefill (npu_prompt_flash_attention, rotary, rms_norm, swiglu) and optional rescore.
+        dummy_prefix = torch.zeros((16, int(self.cfg.hidden_size)), dtype=self.dtype, device=self.device)
+        _ = self.prefill(dummy_prefix, broadcast_batch=self.max_batch_size)
+        if warmup_rescore:
+            try:
+                _ = self.score_candidates_shared_prefix(dummy_prefix, ["a", "a b"])
+            except Exception:
+                pass
         if self.is_npu:
             torch.npu.synchronize()
         self.compile_ms = (time.perf_counter() - t0) * 1000.0
         self._cached_prefix_ref = None
+        self._cached_prefix_logits = None
+        self._cached_prefix_len = 0
         return self.compile_ms
 
     @torch.inference_mode()

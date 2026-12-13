@@ -42,6 +42,10 @@ pace_args=()
 if [[ "${PACE:-0}" == "1" ]]; then
     pace_args+=(--pace)
 fi
+annot_args=()
+if [[ -n "${ANNOTATIONS:-}" ]]; then
+    annot_args+=(--annotations "$ANNOTATIONS" --max-sample-diff "${MAX_SAMPLE_DIFF:-16}")
+fi
 extra_arr=()
 if [[ -n "$extra_flags" ]]; then
     read -ra extra_arr <<< "$extra_flags"
@@ -53,7 +57,7 @@ decode() {
     printf '\n=== [%s] running ===\n' "$tag"
     python online/streaming_tasu.py --manifest "$run/manifest.jsonl" --output "$run/$tag.jsonl" \
         --ckpt-dir "$ckpt" --rescore-config "$config" "${pace_args[@]}" "${extra_arr[@]}" "$@"
-    python online/eval_online_metrics.py --events "$run/$tag.jsonl" --output "$run/$tag.metrics.json"
+    python online/eval_online_metrics.py --events "$run/$tag.jsonl" "${annot_args[@]}" --output "$run/$tag.metrics.json"
     python - "$run/manifest.jsonl" "$run/$tag.jsonl" "$run/$tag.hyp.tsv" "$tag" <<'PY'
 import json
 import sys
@@ -144,9 +148,23 @@ for tag in tags:
         if '"type": "final"' in line or '"type":"final"' in line
     ]
     finals = [e for e in finals if e.get("type") == "final"]
+    # Official end-to-end finalization latency: audio_eof_received_to_final_ms (includes final acoustic block).
+    eof_ms_all = [
+        round(e["elapsed_ms"] - e["audio_eof_elapsed_ms"], 3)
+        for e in finals
+        if e.get("reason") == "audio_eos"
+        and e.get("elapsed_ms") is not None
+        and e.get("audio_eof_elapsed_ms") is not None
+    ]
+    eof_ms_steady = eof_ms_all[1:] if len(eof_ms_all) > 1 else eof_ms_all
+    cold0_eof_ms = round(eof_ms_all[0], 1) if eof_ms_all else None
+
+    # Stage breakdown timings (inside FinalDecoder).
     gen_ms = [e["generate_ms"] for e in finals if "generate_ms" in e]
+    gen_ms_steady = gen_ms[1:] if len(gen_ms) > 1 else gen_ms
     rr_ms = [e["rerank_ms"] for e in finals if "rerank_ms" in e]
-    fin_ms = [e["final_decode_ms"] for e in finals if "final_decode_ms" in e]
+    fin_decode_ms = [e["final_decode_ms"] for e in finals if "final_decode_ms" in e]
+    fin_decode_steady = fin_decode_ms[1:] if len(fin_decode_ms) > 1 else fin_decode_ms
     ms_per_step = [e["decode_ms_per_step"] for e in finals if e.get("decode_steps", 0) > 0 and "decode_ms_per_step" in e]
     steps = [e["decode_steps"] for e in finals if "decode_steps" in e]
     agree = [bool(e.get("qwen_ctc_top1_agree")) for e in finals]
@@ -158,48 +176,69 @@ for tag in tags:
         s = quantiles(vals)
         return s[key] if s else None
 
+    eof_metric = metrics["finalization"].get("audio_eof_received_to_final_ms")
+    clock_metric = metrics["finalization"].get("audio_clock_end_to_final_ms")
+    wl = metrics.get("word_latency", {})
+
     row = {
         "tag": tag,
         "wer_clean": round(wer["wer_percent"], 4),
         "errors": wer["substitutions"] + wer["deletions"] + wer["insertions"],
         "ref_words": wer["reference_words"],
         "finals": len(finals),
+        # Primary official finalization latency: audio_eof_received_to_final_ms (all + cold0 + steady [1:]).
+        "cold0_eof_ms": cold0_eof_ms,
+        "eof_to_final_p50_ms": eof_metric["p50"] if eof_metric else q(eof_ms_all, "p50"),
+        "eof_to_final_p90_ms": eof_metric["p90"] if eof_metric else q(eof_ms_all, "p90"),
+        "eof_to_final_p95_ms": eof_metric["p95"] if eof_metric else q(eof_ms_all, "p95"),
+        "eof_to_final_max_ms": round(max(eof_ms_all), 1) if eof_ms_all else None,
+        "steady_eof_to_final_p50_ms": q(eof_ms_steady, "p50"),
+        "steady_eof_to_final_p95_ms": q(eof_ms_steady, "p95"),
+        "steady_eof_to_final_max_ms": round(max(eof_ms_steady), 1) if eof_ms_steady else None,
+        "audio_clock_end_to_final_p50_ms": clock_metric["p50"] if clock_metric else None,
+        "audio_clock_end_to_final_p95_ms": clock_metric["p95"] if clock_metric else None,
+        # Stage breakdown timings (excluding final acoustic block).
+        "final_decode_p50_ms": q(fin_decode_ms, "p50"),
+        "final_decode_p95_ms": q(fin_decode_ms, "p95"),
+        "steady_final_decode_p50_ms": q(fin_decode_steady, "p50"),
         "gen_p50_ms": q(gen_ms, "p50"),
-        "gen_p90_ms": q(gen_ms, "p90"),
         "gen_p95_ms": q(gen_ms, "p95"),
-        "gen_max_ms": round(max(gen_ms), 1) if gen_ms else None,
+        "steady_gen_p50_ms": q(gen_ms_steady, "p50"),
+        "steady_gen_max_ms": round(max(gen_ms_steady), 1) if gen_ms_steady else None,
         "ms_per_step_p50": q(ms_per_step, "p50"),
         "avg_decode_steps": round(sum(steps) / len(steps), 2) if steps else None,
         "max_beam_len": max(max_beam_lens) if max_beam_lens else None,
         "rerank_p50_ms": q(rr_ms, "p50"),
         "rerank_p90_ms": q(rr_ms, "p90"),
-        "final_p50_ms": q(fin_ms, "p50"),
-        "final_p90_ms": q(fin_ms, "p90"),
-        "final_p95_ms": q(fin_ms, "p95"),
-        "final_max_ms": round(max(fin_ms), 1) if fin_ms else None,
         "agree_rate": round(sum(agree) / len(agree), 4) if agree else None,
         "spec_full_accept_rate": round(sum(spec_full) / len(spec_full), 4) if spec_full else None,
         "spec_avg_accept_rate": round(sum(spec_rate) / len(spec_rate), 4) if spec_rate else None,
         "normalized_erasure": round(metrics["stability"]["normalized_erasure"], 4)
         if metrics["stability"]["normalized_erasure"] is not None else None,
         "stable_revoked_words": metrics["stability"]["stable_revoked_words"],
+        "stable_word_coverage": round(wl["stable_word_coverage"], 4)
+        if wl.get("stable_word_coverage") is not None else None,
     }
     rows.append(row)
 
 (run / "summary.json").write_text(json.dumps(rows, indent=2) + "\n", encoding="utf-8")
 
-header = "| tag | WER% | err | gen P50 | gen P95 | gen max | ms/tok P50 | avg steps | rr P50 | final P50 | final P95 | final max | spec_full |"
-sep = "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+header = (
+    "| tag | WER% | err | cold0 eof | eof->fin P50 | eof->fin P95 | steady P50 | steady P95 | "
+    "steady max | final_dec P50 | gen P50 | ms/tok | avg_st | rr P50 | spec_full |"
+)
+sep = "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
 lines = [header, sep]
 def fmt(v, suffix=""):
     return "-" if v is None else f"{v}{suffix}"
 for r in rows:
     lines.append(
         f"| {r['tag']} | {r['wer_clean']:.4f}% | {r['errors']} | "
-        f"{fmt(r['gen_p50_ms'])} | {fmt(r['gen_p95_ms'])} | {fmt(r['gen_max_ms'])} | "
-        f"{fmt(r['ms_per_step_p50'])} | {fmt(r['avg_decode_steps'])} | "
-        f"{fmt(r['rerank_p50_ms'])} | {fmt(r['final_p50_ms'])} | {fmt(r['final_p95_ms'])} | "
-        f"{fmt(r['final_max_ms'])} | {fmt(r['spec_full_accept_rate'])} |"
+        f"{fmt(r['cold0_eof_ms'])} | {fmt(r['eof_to_final_p50_ms'])} | {fmt(r['eof_to_final_p95_ms'])} | "
+        f"{fmt(r['steady_eof_to_final_p50_ms'])} | {fmt(r['steady_eof_to_final_p95_ms'])} | "
+        f"{fmt(r['steady_eof_to_final_max_ms'])} | {fmt(r['final_decode_p50_ms'])} | "
+        f"{fmt(r['gen_p50_ms'])} | {fmt(r['ms_per_step_p50'])} | {fmt(r['avg_decode_steps'])} | "
+        f"{fmt(r['rerank_p50_ms'])} | {fmt(r['spec_full_accept_rate'])} |"
     )
 table = "\n".join(lines) + "\n"
 (run / "summary.md").write_text(table, encoding="utf-8")

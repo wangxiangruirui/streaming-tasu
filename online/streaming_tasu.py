@@ -103,8 +103,8 @@ class FinalDecoder:
                 max_cache_len=cache_len,
                 compile_graph=compile_graph,
             )
-            if compile_graph:
-                compile_ms = self.fast_engine.warmup()
+            if compile_graph or (not getattr(args, "no_warmup", False) and device.type == "npu"):
+                compile_ms = self.fast_engine.warmup(warmup_rescore=True)
                 print(
                     f"[FastQwenEngine] engine={requested_engine} attn={self.llm_attn} "
                     f"beams={self.beams} cache={cache_len} warmup_ms={compile_ms:.1f}",
@@ -573,6 +573,68 @@ def check_reference(session, wave):
     }
 
 
+@torch.inference_mode()
+def warmup_runtime(acoustic, frontend, pieces, device, args, final_decoder):
+    """Run one synthetic utterance end-to-end so acoustic + LLM CANN kernels warm up before utt 0."""
+    if device.type != "npu" or getattr(args, "no_warmup", False):
+        return 0.0
+    started = time.perf_counter()
+    # 2.0s synthetic waveform exercises initial, cached-middle, and final-flush acoustic chunks.
+    t = np.arange(2 * SAMPLE_RATE, dtype=np.float32) / SAMPLE_RATE
+    dummy_wave = (0.02 * np.sin(2.0 * math.pi * 440.0 * t)).astype(np.float32)
+    warm_args = argparse.Namespace(**vars(args))
+    warm_args.pace = False
+    warm_args.endpoint = "audio-eos"
+    warm_args.check_reference = False
+    warm_session = StreamingSession(acoustic, frontend, pieces, device, warm_args, final_decoder)
+    first = warm_args.packet_samples or (880 + STRIDE * (warm_args.chunk + warm_args.right - 1))
+    packet_size = warm_args.packet_samples or STRIDE * warm_args.chunk
+    ends = sorted(set(range(first, len(dummy_wave), packet_size)).union([len(dummy_wave)]))
+    saved_max = final_decoder.max_new_tokens if final_decoder is not None else None
+    saved_agree = final_decoder.agree_fast_path if final_decoder is not None else None
+    did_full_finalize = False
+    try:
+        if final_decoder is not None:
+            final_decoder.max_new_tokens = min(final_decoder.max_new_tokens, 8)
+            final_decoder.agree_fast_path = False
+        start = 0
+        for end in ends:
+            for ev in warm_session.accept(dummy_wave[start:end], is_final=(end == len(dummy_wave))):
+                if ev.get("type") == "final" and ev.get("source") not in ("ctc_blank_gate", "vad_silence_gate"):
+                    did_full_finalize = True
+            start = end
+        # Always warm up FinalDecoder.finalize (projector + generate/speculative + rescorer + ctc_loss)
+        # if the synthetic sine wave triggered ctc_blank_gate.
+        if final_decoder is not None and not did_full_finalize and warm_session.posterior.frames > 0:
+            lp = warm_session.posterior.log_probs().copy()
+            word_ids = [
+                idx for idx, piece in enumerate(pieces.pieces)
+                if idx > 3 and any(ch.isalpha() for ch in piece)
+            ][:2]
+            if len(word_ids) == 2 and lp.shape[0] >= 2:
+                lp[0, :] = -20.0
+                lp[0, word_ids[0]] = 0.0
+                lp[1, :] = -20.0
+                lp[1, word_ids[1]] = 0.0
+                txt_pair = pieces.decode(tuple(word_ids)) or "a"
+                _ = final_decoder.finalize(
+                    lp,
+                    txt_pair,
+                    [(tuple(word_ids), 0.0), ((word_ids[0],), -0.5)],
+                    pieces,
+                )
+    finally:
+        if final_decoder is not None:
+            if saved_max is not None:
+                final_decoder.max_new_tokens = saved_max
+            if saved_agree is not None:
+                final_decoder.agree_fast_path = saved_agree
+    torch.npu.synchronize()
+    elapsed_ms = (time.perf_counter() - started) * 1000.0
+    print(f"[Warmup] e2e_warmup_ms={elapsed_ms:.1f}", file=sys.stderr, flush=True)
+    return elapsed_ms
+
+
 def load_runtime(args):
     add_module_paths()
     from eval_streaming import normalize_for_sv
@@ -590,6 +652,7 @@ def load_runtime(args):
             word_case=args.kenlm_word_case,
         )
     final = None if args.ctc_only else FinalDecoder(args, device)
+    warmup_runtime(acoustic, frontend, pieces, device, args, final)
     return acoustic, frontend, pieces, device, args, final
 
 
@@ -739,6 +802,7 @@ def main():
     parser.add_argument("--check-reference", action="store_true")
     parser.add_argument("--pace", action="store_true", help="Follow the waveform clock during replay")
     parser.add_argument("--ctc-timing-trace", action="store_true", help="Record per-block greedy CTC frame IDs")
+    parser.add_argument("--no-warmup", action="store_true", help="Skip synthetic end-to-end NPU startup warmup")
     args = parser.parse_args()
     if min(args.chunk, args.qwen_beams, args.max_new_tokens, args.static_cache_len,
            args.ctc_rescore_topk, args.stable_candidates, args.stable_confirm_blocks) < 1 or args.right < 0:
