@@ -1,0 +1,105 @@
+"""CPU regression tests for run_v4_replay (FULL/OFF decoding, demo output, eval_v4 integration)."""
+import contextlib
+import io
+from pathlib import Path
+import sys
+import unittest
+
+import numpy as np
+import torch
+
+ONLINE = Path(__file__).resolve().parent
+PHASE_B = ONLINE.parent / "phase-b"
+for p in (ONLINE, PHASE_B):
+    if str(p) not in sys.path:
+        sys.path.insert(0, str(p))
+
+import eval_v4 as ev
+from npu_fast_qwen import FastQwenEngine
+import run_v4_replay as rep
+from test_v4_model import build_tiny_interleaved
+from test_v4_session import Acoustic, Script, ToyModel
+import v4_model as vm
+import v4_session as vs
+
+
+class TestV4Replay(unittest.TestCase):
+    def test_parse_packet_sizes_and_psd_drop_blank(self):
+        self.assertEqual(rep.parse_packet_sizes("320"), 320)
+        self.assertEqual(rep.parse_packet_sizes("79, 321"), [79, 321])
+        with self.assertRaises(ValueError):
+            rep.parse_packet_sizes("0")
+        probs = torch.tensor([
+            [0.95, 0.05, 0.0],  # high-conf blank -> dropped
+            [0.60, 0.40, 0.0],  # low-conf blank -> kept
+            [0.05, 0.90, 0.05], # non-blank 1 -> merged
+            [0.05, 0.85, 0.10], # non-blank 1 -> merged
+            [0.98, 0.02, 0.0],  # high-conf blank -> dropped
+        ])
+        out = rep.psd_drop_blank(probs, blank_id=0, blank_threshold=0.90)
+        self.assertEqual(out.shape, (2, 3))
+        torch.testing.assert_close(out[0], probs[1])
+        torch.testing.assert_close(out[1], probs[2:4].mean(dim=0))
+
+    def test_v4_replay_checkpoint_sha_and_demo_to_eval_v4(self):
+        row = {
+            "key": "demo",
+            "target": "WE KNOW",
+            "num_samples": 24000,
+            "words": [
+                {"word": "WE", "start_ms": 30, "end_ms": 590},
+                {"word": "KNOW", "start_ms": 1300, "end_ms": 1480},
+            ],
+        }
+        events = list(vs.replay(
+            ToyModel(), Acoustic(), np.zeros(24000), "demo", "unit-run",
+            pace=False, packet_samples=320, checkpoint_sha256="abc123",
+            decoder=Script(101, 105, 105, 102, 105, 106),
+        ))
+        self.assertTrue(all(e.get("checkpoint_sha256") == "abc123" for e in events))
+        u, words = ev.score_one(row, events, mode="V4-MFA")
+        self.assertEqual(u["counts"]["C"], 2)
+        self.assertEqual(u["errors"], [])
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rep.print_demo_trajectory(row, events)
+        out = buf.getvalue()
+        self.assertIn("Trajectory: demo", out)
+        self.assertIn("we know", out)
+
+    def test_decode_whole_sentence_full_and_fast_engine_score_with_eval_v4(self):
+        model = build_tiny_interleaved(vm.FULL, seed=31).eval()
+        # Force deterministic decode of [101, eos_id] via a stub tokenizer decode
+        model.tokenizer.decode = lambda ids, **kw: "".join({101: "we", 102: " know"}.get(i, "x") for i in ids)
+
+        class TinyAcoustic:
+            def push(self, wave, is_final):
+                if is_final:
+                    return [type("B", (), {"frame_count": 5, "compressed_probs": torch.softmax(torch.ones(2, 8), dim=-1)})()]
+                return []
+
+        ev_native = rep.decode_whole_sentence(
+            model, vm.FULL, np.zeros(8000), "demo", "full-run",
+            acoustic_factory=lambda uid: TinyAcoustic(), pace=False, max_tokens=4, checkpoint_sha256="sha1",
+        )
+        self.assertEqual(ev_native["type"], "final")
+        self.assertEqual(ev_native["checkpoint_sha256"], "sha1")
+        row = {"key": "demo", "target": "WE", "num_samples": 8000, "words": [{"word": "WE", "start_ms": 10, "end_ms": 400}]}
+        u, _ = ev.score_one(row, [ev_native], mode="FULL")
+        self.assertEqual(u["id"], "demo")
+
+        # Fast engine parity on FULL mode
+        model.merge_lora()
+        fast = FastQwenEngine(model.llm, model.tokenizer, max_batch_size=1, max_cache_len=64, compile_graph=False)
+        ev_fast = rep.decode_whole_sentence(
+            model, vm.FULL, np.zeros(8000), "demo", "full-run",
+            acoustic_factory=lambda uid: TinyAcoustic(), pace=False, max_tokens=4,
+            checkpoint_sha256="sha1", fast_engine=fast,
+        )
+        self.assertEqual(ev_fast["text_ids"], ev_native["text_ids"])
+        self.assertEqual(ev_fast["stop"], ev_native["stop"])
+
+
+if __name__ == "__main__":
+    unittest.main()

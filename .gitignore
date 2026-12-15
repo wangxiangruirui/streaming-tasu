@@ -4,8 +4,12 @@
 !README.md
 !.gitignore
 !.gitattributes
+!V4_INTERLEAVE.md
 !full-test-clean/assets/recipe.json
 !full-test-clean/assets/training_recipe.json
+!phase-b/v4_pilot.json
+!phase-b/run_v4_pipeline.sh
+!online/run_v4_eval.sh
 **/data
 **/runtime
 **/offline-archived
