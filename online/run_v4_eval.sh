@@ -30,12 +30,13 @@ NPUS=${5:-1}
 BACKEND=${6:-native}
 PACE=${7:-0}
 OFFICIAL=${8:-auto}
+if [[ $# -ge 8 ]]; then shift 8; else shift $#; fi
 
 [[ -n "$MODE" && -n "$MANIFEST" && -n "$OUT_DIR" ]] || usage
 mkdir -p "$OUT_DIR/shards"
 OUT_DIR=$(cd "$OUT_DIR" && pwd -P)
 
-EXTRA=()
+EXTRA=("$@")
 if [[ "$SNAPSHOT" != "none" ]]; then
   EXTRA+=(--snapshot "$SNAPSHOT")
 fi

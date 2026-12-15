@@ -25,24 +25,33 @@
 | 模型与模板 | `phase-b/v4_model.py` | `Interleaved`（`V4-MFA` / `FULL` / `OFF`）、控制参数与诊断、Phase B 防泄漏保护、LoRA 合并 |
 | 校验与清单 | `phase-b/v4_manifest.py`, `phase-b/v4_checks.py` | `RunManifest`、`config.yaml`、`commands.txt`、真实样本分包不变性 / 无未来泄漏 / 缓存等价数值验收 |
 | 训练与入口 | `phase-b/v4_train.py`, `phase-b/run_v4_train.py`, `phase-b/run_v4_pipeline.sh` | 全局有效词元归一化 DDP、int64 精确样本计数、原子断点保存与重载 bit-exact 校验、步骤 0–6 统一启动脚本 |
-| 在线推理 | `online/v4_session.py`, `online/npu_fast_qwen.py`, `online/run_v4_replay.py`, `online/run_v4_eval.sh` | 追加式 `Session` / `CachedDecoder` / `FastQwenStream`（偏移 `start_pos` 预填充 + `WaitOutputHead` + `torchair` GE 图编译）、`V4-MFA`/`FULL`/`OFF` 回放与 `--demo` 轨迹检查 |
-| 评测与选模 | `online/eval_v4.py` | 官方 WeNet WER（联调 `score.py`）、词级/块级/句级时延、反拖延覆盖率、共同正确集、配对自助法置信区间与 `select-dev` 门控选模 |
+| 在线推理 | `online/v4_session.py`, `online/npu_fast_qwen.py`, `online/run_v4_replay.py`, `online/verify_off_parity.py`, `online/run_v4_eval.sh` | 追加式 `Session` / `CachedDecoder` / `FastQwenStream`（偏移 `start_pos` 预填充 + `WaitOutputHead` + `torchair` GE 图编译）、逐块实时流式消费与异步日志（`committed_ms` / `visible_ms` / `consumer_ms` 分离）、原版 `[0,1,2,2]` `OFF-original`/`OFF-greedy` 与 6 级逐层等价校验 |
+| 评测与选模 | `online/eval_v4.py` | 官方 WeNet WER（联调 `score.py`）、独立由音频长度反算分块/尾帧完整性校验、词级/块级/句级时延、模型额外等待块数 `d_j = e_j - a_j`、反拖延覆盖率、共同正确集、配对自助法置信区间与 `select-dev` 门控选模（禁止静默后端回退与跨切分配置漂移） |
 | 回归测试 | `phase-b/test_v4_*.py`, `full-test-clean/driver/test_v4_acoustic.py`, `online/test_v4_*.py`, `online/test_eval_v4.py` | CPU 单元测试与全链回归测试 |
 
 ## 3. 实测验收记录（镜像 `hub.szaic.com/sjtu/sjtu_yukai-xiangrui.wang-tasu-smoke:v0.1.2`，Ascend 910B4-1）
 
-1. **全量 CPU 单元测试（`bash phase-b/run_v4_pipeline.sh test`）**: **79/79 全部通过**（`phase-b/test_v4_*.py` 18/18、`full-test-clean/driver/test_v4_acoustic.py` 4/4、`online/test_*.py` 57/57，含既有 v3.1 全部回归测试，断点恢复 bit-exact 一致）。
+1. **全量 CPU 单元测试（`bash phase-b/run_v4_pipeline.sh test`）**: **86/86 全部通过**（`phase-b/test_v4_*.py` 23/23、`full-test-clean/driver/test_v4_acoustic.py` 4/4、`online/test_*.py` 59/59，含 P1-1/P1-2/P1-4 及工程项 1–4 全部回归测试与既有 v3.1 回归测试，断点恢复 bit-exact 一致）。
 2. **四句真实样例审计（`audit-pilot`）**: 连接昇腾真实 `train/multitask.jsonl`（281,240 句）、Kaldi `.ark` 真实音频与 `Qwen2TokenizerFast`，**4/4 通过（`status: "ok"`，`timing_coverage: 1.0`，`issues.jsonl` 为空，`apostrophe_normalized: 1`）**，对话头 `V4-MFA=43` 行、`FULL=23` 行，共 98 块（15 空块）、151 词、168 文本词元。
-3. **步骤 0 + 步骤 2 真实权重数值验收（`check --check-count 2 --check-fast`）**:
+3. **步骤 0 + 步骤 2 真实权重数值验收与五路缓存等价性证明（`check --check-fast-ge`）**:
    - 分包不变性（`tiny`/`regular`/`random`/`all`）：块数、帧范围、压缩行数 100% 一致，最大概率差 `<= 3.98e-4`。
    - 无未来信息泄漏：`future_audio: equal`（`rtol=0, atol=0`），`future_sequence.max_abs_delta = 0.0`。
    - `npu_prompt_flash_attention` 校验：相对 fp32 参考注意力平均误差 `1.70e-4`（最大 `0.012`），因果性误差严格 `0.0`。
-4. **步骤 3 双分支 NPU 冒烟（`smoke`）**:
-   - `V4-MFA` 2 步训练：损失 `2.464 -> 2.206`，`projector`/`lora`/`control` 全部更新（含步骤 1 `lora_A` 更新），冻结基座不变，`RELOAD_OK 2`（`rtol=0, atol=0`），峰值显存 8.7 GB，0.97 s/step。
-   - `FULL` 2 步训练：损失 `0.468 -> 0.133`，`RELOAD_OK 2`，峰值显存 7.7 GB，0.93 s/step；回放 4 句即达 **1.3245% WER（149/151，官方 `score.py` 一致，0 异常）**。
-5. **步骤 4 四句真实过拟合与三后端回放（30 步）**:
-   - `native`、`fused-eager`（RTF = `0.422`）与 `fused-ge`（`torchair` GE 图编译 + `WaitOutputHead`，RTF = `0.386`）三个后端在完全使用模型自回归历史的在线逐块解码中全部达到 **0.0000% WER（151/151，官方 `score.py` 一致）、0 异常、`raw_eos_hit_rate = 1.0`、`empty_block_rate = {empty: 1.0, speech: 0.0}`**。
-   - 样例 `8422-283572-0028` 实测轨迹完整复现方案第 3.4 节预期：第 9 块输出 `' so i'` + `wait`，第 10 块（跨块词 `supposed` 进行中）输出 `''` + `wait`，第 11 块输出 `' supposed'` + `wait`，第 12 块输出 `' said mother'` + `wait`，句末 `AUDIO_END` 正常 `EOS` 收束。
+   - **已训练 10k `V4-MFA` 权重上的五路同历史 + 自由解码数值根因证明**（`full` / `recompute` / `native` / `fused-eager` / `fused-ge` 含 `append_token` 编译图路径）：
+     - 编译图一致性：`fused-ge` vs `fused-eager` 最大偏差仅 `0.4375`（与 `native`/`recompute` 相对 `full` 的 `0.42–0.56` 同量级），证明 `torchair` GE 图与 `scatter_update_` 零实现错误。
+     - 逐算子消融与 FP32 金标准比对（`5688-41232-0062`）：`FastQwenEngine` 与 `HF-bf16` 之间 `2.1–3.9` 最大偏差源于 `torch_npu.npu_rms_norm` 在 FP32 精度下完成 RMSNorm 权重乘法后再转 BF16，而 HF `Qwen2RMSNorm` 先截断 BF16 再乘权重；**以 FP32 整段前向为金标准时，`Fast-bf16`（max `2.1296` / mean `0.1030`）实际比 `HF-bf16`（max `3.3168` / mean `0.1329`）更接近精确 FP32 值**，关闭 `npu_rms_norm` 后偏差即回落至 `1.18`。
+     - 门控结果：4 句全链 `0` 处高置信预测分歧（`margin > 0.5`）、`0` 处高置信 WAIT 决策分歧、`0` 处 EOS 决策分歧（唯一 2 处 WAIT 边界翻转均为 FP32 差值 `0.0002` / `0.26` 的极近贴边，且在 `pos=54` 处 `fused-ge` 与 FP32 及真值标签 `' the'` 一致），自由解码 4/4 `final_text` 与 `final_text_ids` 100% 一致。
+4. **P1-3 离线 `OFF` 基线 6 级逐层等价校验（`online/verify_off_parity.py`，32 句真实语音）**:
+   - 修复原 `SenseVoiceSmall` 字典映射（`lid_dict["en"]=4, textnorm_dict["woitn"]=15`）与 `WavFrontend(dither=1.0)` 差异，严格对齐 `Multitask/model/ps-slm.py` 任务前缀 `[0, 1, 2, 2]` 与推理期 `dither=0.0`，并同时支持 `OFF-original`（`--num-beams 4`）与 `OFF-greedy`（`--num-beams 1`）。
+   - 32 句全链 6 级（特征、编码器输出、CTC 后验、PSD 压缩后验、投影层输出、Qwen 首词元分数）最大绝对差均为 **`0.0`**，`top1_mismatches = 0`（`OFF_PARITY_OK`）。
+5. **步骤 3 单卡/八卡 HCCL DDP 冒烟与断点恢复**:
+   - 单卡双分支（`V4-MFA` / `FULL`）2 步更新、`projector`/`lora`/`control` 全部更新（含步骤 1 `lora_A`）、冻结基座不变、`RELOAD_OK 2`（`rtol=0, atol=0`）。
+   - 八卡 HCCL DDP 断点恢复（`v4-ddp8-cont` vs `v4-ddp8-res`）：`no_sync()` 梯度累计与全局有效词元归一化验证通过，步骤 1 梯度范数逐比特一致（`49.957653`），步骤 2 受跨进程 NPU `lora_dropout=0.05` 随机数影响相对偏差 `0.06%`。
+6. **步骤 4 32 句过拟合与三后端回放（`runs/v4-overfit32-20261215`，30 epochs = 120 步）**:
+   - `native_unpaced` 与 8 卡 `fused_ge_paced` 均达到完全一致的 **0.0916% WER（1,091/1,092，S=0 D=1 I=0，610 块块级 `text_ids` 0 分歧，0 异常，`raw_eos_hit_rate = 1.0`）**。
+7. **步骤 5 10k 分层短跑对照（`runs/v4-shortrun10k-{mfa,full}-seed42`，2 epochs = 210 步，70.51 小时）**:
+   - `V4-MFA` 10k 终值损失 `0.3696`（`text=0.4512, wait=0.2360, eos=0.0199`），峰值显存 `14.39 GB`，7.31 s/step；`FULL` 10k 终值损失 `0.0449`，峰值显存 `12.16 GB`，7.11 s/step。
+   - `V4-MFA` 10k `dev-clean` 无节拍实测：**WER = 5.7957%**（51,713/54,402，S=2,317 D=372 I=464），`decode_failures = 0`，`raw_eos_hit_rate = 1.0`（2,703/2,703），`last_chunk_word_rate = 2.38%`，`model_wait_ms` P50 = `0.0 ms` / P90 = `184.0 ms` / P95 = `660.0 ms` / Max = `660.0 ms`（零词拖延超过 1 块）。
 
 ## 4. 全量 MFA 对齐数据状态
 
@@ -60,7 +69,7 @@
 
 全量 7 切分（292,367 句）实测审计发现并按方案第 3.2 节逐项留痕：
 - **清单键对齐**：四个评测集（`dev-clean` 2,703 / `dev-other` 2,864 / `test-clean` 2,620 / `test-other` 2,939）与训练集清单（281,240 句）均实现 0 条缺对齐（`missing_alignment=0`）；仅 `train-other-500` 中存在 1 条 MFA 独有异常句 `5280-204997-0049`（68 字符无空格长串，不在昇腾训练清单内），需显式传 `--allow-missing-train-manifest 1` 放行并在 `issues.jsonl` 标明 `excluded_from_training=true`。
-- **已证明的 Kaldi `.ark` 尾部截断（1/15/16 采样点，≤ 1 ms）**：跨全部 7 切分共有 8,031 句（训练 7,746 + 开发/测试 285）在 `yangyi` Kaldi `.ark` 中比原始 LibriSpeech `.flac` 少 1、15 或 16 个采样点且 `decoded_num_samples % 16 == 0`。对训练与测试归档三类差值抽样比对原始 `.flac` 波形，**前缀 int16 SHA-256 在 shift=0 处 100% 逐比特一致**（起始时间轴零偏移、无重采样）。`v4_data.py` 仅对 `0 < mfa - decoded <= 16` 且 `decoded % 16 == 0` 的样本记录 `audio_transform.type="proven_trailing_trim"`（并在末词恰触及被截 1 ms 尾窗的 229 句上记录 `orig_end_ms` 并收口 1 ms）；任何未证明的长度偏差仍严格拒绝。
+- **已证明的 Kaldi `.ark` 尾部截断（1/15/16 采样点，≤ 1 ms）**：跨全部 7 切分共有 8,031 句（训练 7,746 + 开发/测试 285）在 `yangyi` Kaldi `.ark` 中比原始 LibriSpeech `.flac` 少 1、15 或 16 个采样点且 `decoded_num_samples % 16 == 0`。对训练与测试归档三类差值抽样比对原始 `.flac` 波形，**前缀 int16 SHA-256 在 shift=0 处 100% 逐比特一致**（起始时间轴零偏移、无重采样）。`v4_data.py` 仅严格放行已观测集合 `diff in {1, 15, 16}` 且 `decoded % 16 == 0`（并支持 `--trim-proof-manifest` 逐句绑定前缀哈希）记录 `audio_transform.type="proven_trailing_trim"`（在 229 条末词触尾句上留存 `orig_end_ms` 收口 1 ms）；任何其它未证明差值（如 7 采样点）一律严格拒绝。
 - **全语料序列长度上界**：全部 7 切分 `cross_word_tokens=0`，每块最大词元数 `max_delta_tokens=13`（远小于默认上限 32），`V4-MFA` 单句最大序列上界 `853` 行（远小于默认缓存上限 8,192）。
 
 执行 `bash phase-b/run_v4_pipeline.sh audit-full <MFA_DIR> runs/<audit_id> 10000 --allow-missing-train-manifest 1 --workers 32` 即可一键复现全量 7 切分审计、`pilot32.jsonl` 与分层短跑子集生成。

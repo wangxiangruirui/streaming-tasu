@@ -85,6 +85,13 @@ def verify_qwen_assets(qwen_dir: Path) -> dict:
     tok_files = sorted(qwen_dir.glob("tokenizer*.json"))
     if not tok_files:
         raise FileNotFoundError(f"Missing tokenizer JSON files in {qwen_dir}")
+    weight_files = sorted(
+        list(qwen_dir.glob("*.safetensors"))
+        + list(qwen_dir.glob("pytorch_model*.bin"))
+        + list(qwen_dir.glob("*.index.json"))
+    )
+    if not weight_files:
+        raise FileNotFoundError(f"Missing base Qwen weight files in {qwen_dir}")
     return {
         "qwen_dir": str(qwen_dir),
         "hidden_size": cfg["hidden_size"],
@@ -92,6 +99,7 @@ def verify_qwen_assets(qwen_dir: Path) -> dict:
         "eos_token_id": cfg["eos_token_id"],
         "config_sha256": sha256(cfg_path),
         "tokenizer_files": {p.name: sha256(p) for p in tok_files},
+        "weight_files": {p.name: sha256(p) for p in weight_files},
     }
 
 
@@ -129,6 +137,7 @@ def compute_identity(
         "projector_sha256": projector_sha,
         "qwen_config_sha256": qwen_info["config_sha256"],
         "qwen_tokenizer_files": qwen_info["tokenizer_files"],
+        "qwen_weight_files": qwen_info["weight_files"],
         "chunk_frames": CHUNK,
         "right_frames": RIGHT_CONTEXT,
         "history_floor_frames": HISTORY_FLOOR,
@@ -278,6 +287,14 @@ def write_run_manifest(work: Path, run_id: str, experiment: str, args, identity:
         "artifacts_dir": str(work.resolve()),
     }
     manifest_path = work / "manifest.json"
+    if manifest_path.exists():
+        if not getattr(args, "resume", None) and not getattr(args, "check_only", False):
+            raise FileExistsError(
+                f"Refusing to overwrite existing {manifest_path}; use a new --run-id or pass --resume"
+            )
+        if getattr(args, "resume", None):
+            return write_resume_attempt(work, manifest, argv)
+
     manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
     try:
@@ -290,3 +307,18 @@ def write_run_manifest(work: Path, run_id: str, experiment: str, args, identity:
     with (work / "commands.txt").open("a", encoding="utf-8") as f:
         f.write(f"[{manifest['environment']['timestamp_utc']}] {shlex.join(argv)}\n")
     return manifest_path
+
+
+def write_resume_attempt(work: Path, record: dict, argv: list[str]) -> Path:
+    """Append a verified resume record under resume/ without overwriting manifest.json or config.yaml."""
+    resume_dir = Path(work) / "resume"
+    resume_dir.mkdir(parents=True, exist_ok=True)
+    existing = sorted(resume_dir.glob("attempt-*.json"))
+    next_idx = len(existing) + 1
+    while (resume_dir / f"attempt-{next_idx:03d}.json").exists():
+        next_idx += 1
+    attempt_path = resume_dir / f"attempt-{next_idx:03d}.json"
+    attempt_path.write_text(json.dumps(record, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    with (Path(work) / "commands.txt").open("a", encoding="utf-8") as f:
+        f.write(f"[{record['environment']['timestamp_utc']}] RESUME {shlex.join(argv)}\n")
+    return attempt_path

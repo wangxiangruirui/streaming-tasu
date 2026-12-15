@@ -231,6 +231,52 @@ class TestMetrics(unittest.TestCase):
                 ev.main(opts + good + ["--output", str(root / "never")])
             self.assertFalse((root / "never").exists())
 
+            # Backend fallback or mismatched config_sha256 across dev splits must be rejected
+            fb_args = candidate("FB", 100, 100)
+            p_fb = Path(fb_args[2])
+            d_fb = json.loads(p_fb.read_text(encoding="utf-8"))
+            d_fb["backend_fallbacks"] = 1
+            p_fb.write_text(json.dumps(d_fb), encoding="utf-8")
+            with self.assertRaisesRegex(SystemExit, "No eligible"):
+                ev.main(opts + fb_args + ["--output", str(root / "fail_fb")])
+            self.assertTrue(any("backend_fallbacks" in r
+                                for r in json.loads((root / "fail_fb").read_text())["candidates"]["FB"]["rejected"]))
+
+    def test_rejects_truncated_tail_frames_and_tracks_wait_chunks_and_committed_ms(self):
+        # Exact P1-4 counterexample: 16000 samples => planned_lengths == [11, 6],
+        # dropping trailing 6 frames while reporting frames=11 and status=ok MUST raise ValueError!
+        row = {"key": "trunc", "target": "WE", "num_samples": 16000,
+               "words": [{"word": "WE", "start_ms": 30, "end_ms": 590}]}
+        bad_events = [
+            dict(id="trunc", type="delta", chunk=1, frames=11, frame_start=0, frame_count=11,
+                 core_end_sample=10560, ready_sample=11440, is_flush=False,
+                 received_ms=720, start_ms=730, committed_ms=900, visible_ms=905,
+                 text_ids=[101], delta_text="we", text="we", stop="wait", status="ok", replay_paced=True),
+            dict(id="trunc", type="final", audio_samples=16000, frames=11, eof_received_ms=1005,
+                 final_ms=1100, text="we", stop="eos", status="ok", replay_paced=True),
+        ]
+        with self.assertRaisesRegex(ValueError, "acoustic block plan mismatch"):
+            ev.score_one(row, bad_events, mode="V4-MFA")
+
+        # Committed after visible must raise ValueError
+        row2, ev2 = example()
+        ev2[0]["committed_ms"] = 920
+        ev2[0]["visible_ms"] = 915
+        with self.assertRaisesRegex(ValueError, "committed/visible"):
+            ev.score_one(row2, ev2, mode="V4-MFA")
+
+        # Model extra wait chunks d_j = e_j - a_j histogram
+        row3, ev3 = example(parts=("", "we", " know"))
+        ev3[0]["committed_ms"] = 910
+        ev3[1]["committed_ms"] = 1525
+        ev3[2]["committed_ms"] = 2095
+        u3, w3 = ev.score_one(row3, ev3, mode="V4-MFA")
+        self.assertEqual([w["wait_chunks"] for w in w3], [1, 0])
+        s3 = ev.summarize([u3], w3)
+        self.assertEqual(s3["model_wait_chunks"]["wait_1"], 1)
+        self.assertEqual(s3["model_wait_chunks"]["exact_0"], 1)
+        self.assertEqual(s3["block_ms"]["consumer_publish"]["p50"], 5.0)
+
 
 if __name__ == "__main__":
     unittest.main()

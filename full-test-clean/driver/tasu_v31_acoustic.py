@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import hashlib
 import os
 import sys
+import time
 from pathlib import Path
 
 import kaldiio
@@ -196,21 +197,32 @@ class AcousticStream:
         self.samples = self.frames = 0
         self.previous = None
         self.closed = False
+        self.last_frontend_ms = 0.0
+        self.last_encoder_ms = 0.0
 
     @torch.no_grad()
     def push(self, wave, is_final=False):
         if self.closed:
             if is_final and not len(wave):
+                self.last_frontend_ms = 0.0
+                self.last_encoder_ms = 0.0
                 return []
             raise ValueError("audio after end")
         self.samples += len(wave)
+        t0 = time.perf_counter()
         features, count, self.feat = self.frontend.push(wave, is_final, self.feat)
+        t1 = time.perf_counter()
+        self.last_frontend_ms = (t1 - t0) * 1000.0
+        self.last_encoder_ms = 0.0
         if not count and not is_final:
             return []
         output = self.encoder.forward_online(torch.from_numpy(features[:count])[None].to(self.device),
                                              self.state, is_final=is_final)
         blocks, self.previous = posterior_blocks(self.id, output.ctc_logits[0, :int(output.out_lens[0])],
                                                  self.samples, is_final, self.frames, self.previous)
+        if self.device.type in ("npu", "cuda"):
+            getattr(torch, self.device.type).synchronize(self.device)
+        self.last_encoder_ms = (time.perf_counter() - t1) * 1000.0
         self.frames += sum(b.frame_count for b in blocks)
         if is_final:
             if self.feat.n_lfr != self.frames:

@@ -99,6 +99,70 @@ class TestV4Replay(unittest.TestCase):
         )
         self.assertEqual(ev_fast["text_ids"], ev_native["text_ids"])
         self.assertEqual(ev_fast["stop"], ev_native["stop"])
+        self.assertEqual(ev_fast["requested_backend"], "fused-eager")
+        self.assertEqual(ev_fast["actual_backend"], "fused-eager")
+        self.assertFalse(ev_fast["backend_fallback"])
+
+        # Strict overflow rejects silent fallback unless explicitly opted in
+        ev_err = rep.decode_whole_sentence(
+            model, vm.FULL, np.zeros(8000), "demo", "full-run",
+            acoustic_factory=lambda uid: TinyAcoustic(), pace=False, max_tokens=60,
+            checkpoint_sha256="sha1", fast_engine=fast, requested_backend="fused-eager",
+            allow_backend_fallback=False,
+        )
+        self.assertEqual(ev_err["status"], "error")
+        self.assertIn("fast_engine_cache_overflow", ev_err["error"])
+
+        ev_fb = rep.decode_whole_sentence(
+            model, vm.FULL, np.zeros(8000), "demo", "full-run",
+            acoustic_factory=lambda uid: TinyAcoustic(), pace=False, max_tokens=60,
+            checkpoint_sha256="sha1", fast_engine=fast, requested_backend="fused-eager",
+            allow_backend_fallback=True,
+        )
+        self.assertTrue(ev_fb["backend_fallback"])
+        self.assertEqual(ev_fb["requested_backend"], "fused-eager")
+        self.assertEqual(ev_fb["actual_backend"], "native")
+
+    def test_stream_v4_utterance_publishes_chunks_live_before_eof_and_writes_async(self):
+        import json
+        import tempfile
+
+        seen_live = []
+
+        def consumer(evt):
+            seen_live.append((evt["type"], evt.get("chunk"), evt["text"],
+                              evt.get("committed_ms"), evt.get("visible_ms"), evt.get("consumer_ms")))
+
+        with tempfile.TemporaryDirectory() as td:
+            out_path = Path(td) / "events.jsonl"
+            with rep.AsyncJsonlWriter(out_path) as writer:
+                def on_evt(evt):
+                    consumer(evt)
+                    writer.write(evt)
+
+                events = rep.stream_v4_utterance(
+                    ToyModel(), Acoustic(), np.zeros(24000), "demo", "unit-run",
+                    on_event=on_evt, pace=False, packet_samples=320, checkpoint_sha256="abc123",
+                    decoder=Script(101, 105, 105, 102, 105, 106),
+                    requested_backend="native", collect=True,
+                )
+            lines = [json.loads(l) for l in out_path.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(lines), 4)
+        self.assertEqual([x[0] for x in seen_live], ["delta", "delta", "delta", "final"])
+        # Delta events must carry ready_ms, committed_ms <= visible_ms, and non-negative consumer_ms
+        for d in events[:-1]:
+            self.assertIn("ready_ms", d)
+            self.assertIn("committed_ms", d)
+            self.assertLessEqual(d["committed_ms"], d["visible_ms"])
+            self.assertGreaterEqual(d["consumer_ms"], 0.0)
+        # Packet size change must change config_sha256
+        ev_other_pkt = rep.stream_v4_utterance(
+            ToyModel(), Acoustic(), np.zeros(24000), "demo", "unit-run",
+            pace=False, packet_samples=640, checkpoint_sha256="abc123",
+            decoder=Script(101, 105, 105, 102, 105, 106),
+            requested_backend="native", collect=True,
+        )
+        self.assertNotEqual(events[0]["config_sha256"], ev_other_pkt[0]["config_sha256"])
 
 
 if __name__ == "__main__":

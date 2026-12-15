@@ -25,7 +25,17 @@ SPLITS = {"dev-clean": (2703, 54402), "dev-other": (2864, 50948),
           "test-clean": (2620, 52576), "test-other": (2939, 52343)}
 MARKS = set(string.punctuation + "，。！？：；、（）“”‘’【】《》…「」︰『』")
 CONTROL = re.compile(r"<\|(?:wait|chunk_end|audio_end|im_end|im_start|endoftext)\|>|<speech>")
-WORD_METRICS = ("audio_ms", "visible_ms", "owner_audio_ms", "model_wait_ms")
+WORD_METRICS = ("audio_ms", "visible_ms", "owner_audio_ms", "model_wait_ms", "wait_chunks")
+CHUNK_FRAMES = 11
+FRAME_STRIDE = 960
+FIRST_PACKET_SAMPLES = 880 + (CHUNK_FRAMES + 1 - 1) * FRAME_STRIDE
+
+
+def planned_lengths(samples: int) -> list[int]:
+    """Independent acoustic commit plan for mono 16 kHz audio (C=11, R=1)."""
+    mel = max(0, 1 + (samples - 400) // 160)
+    frames = (mel + 5) // 6
+    return [min(CHUNK_FRAMES, frames - i) for i in range(0, frames, CHUNK_FRAMES)]
 
 
 def read_rows(path):
@@ -199,6 +209,9 @@ def validate(events, streaming, tokenizer=None):
         if not (clock(d, "received_ms") <= clock(d, "start_ms") <= clock(d, "visible_ms")
                 and previous <= d["visible_ms"] <= final["final_ms"]):
             raise ValueError(f"{uid}: inconsistent clocks at {i}")
+        if "committed_ms" in d:
+            if not (clock(d, "start_ms") <= clock(d, "committed_ms") <= clock(d, "visible_ms")):
+                raise ValueError(f"{uid}: inconsistent committed/visible clocks at {i}")
         previous = d["visible_ms"]
         if d.get("status", "ok") == "ok" and d["stop"] != "wait":
             raise ValueError(f"{uid}: successful block missing WAIT")
@@ -221,8 +234,25 @@ def validate(events, streaming, tokenizer=None):
     if final.get("status", "ok") == "ok":
         if final["stop"] != "eos" or (samples >= 400 and not frames):
             raise ValueError(f"{uid}: missing blocks or normal closure")
-        if final.get("frames", frames) != frames:
-            raise ValueError(f"{uid}: committed frame count mismatch")
+        expected_lengths = planned_lengths(samples)
+        actual_lengths = [
+            d.get("frame_count", d["frames"] - (events[i - 1]["frames"] if i > 0 else 0))
+            for i, d in enumerate(events[:-1])
+        ]
+        if actual_lengths != expected_lengths or final.get("frames", frames) != sum(expected_lengths):
+            raise ValueError(
+                f"{uid}: acoustic block plan mismatch: got {actual_lengths} (total={final.get('frames', frames)}), "
+                f"expected {expected_lengths} (total={sum(expected_lengths)}) for {samples} samples"
+            )
+        n_chunks = len(expected_lengths)
+        for k, d in enumerate(events[:-1], 1):
+            exp_core = samples if k == n_chunks else k * CHUNK_FRAMES * FRAME_STRIDE
+            exp_ready = min(samples, FIRST_PACKET_SAMPLES + (k - 1) * CHUNK_FRAMES * FRAME_STRIDE)
+            if d["core_end_sample"] != exp_core or d["ready_sample"] != exp_ready:
+                raise ValueError(
+                    f"{uid}: chunk {k} boundary mismatch: core={d['core_end_sample']} (exp {exp_core}), "
+                    f"ready={d['ready_sample']} (exp {exp_ready})"
+                )
         if kv is not None and (final.get("kv_before") != kv or final.get("kv_after") != kv + 1):
             raise ValueError(f"{uid}: AUDIO_END did not append exactly once")
 
@@ -338,7 +368,7 @@ def score_one(row, events, mode="V4-MFA", valid=valid_char, tokenizer=None):
                     event = deltas[last]
                     ready = event["ready_sample"] / 16
                     visible = event["visible_ms"]
-                    w.update(model_wait_ms=ready - owner_ready)
+                    w.update(model_wait_ms=ready - owner_ready, wait_chunks=last - owner)
                 else:
                     ready, visible = samples / 16, end
                 w["audio_ms"] = ready - b
@@ -354,6 +384,10 @@ def score_one(row, events, mode="V4-MFA", valid=valid_char, tokenizer=None):
              "N": len(ref), "hyp_words": len(hyp), "counts": dict(counts),
              "timing_error": reason, "errors": sorted(set(errors)), "samples": samples, "paced": paced,
              "raw_eos_hit": final.get("raw_eos_hit"), "run_id": final.get("run_id"),
+             "config_sha256": final.get("config_sha256"),
+             "requested_backend": final.get("requested_backend", final.get("backend")),
+             "actual_backend": final.get("actual_backend", final.get("backend")),
+             "backend_fallback": bool(final.get("backend_fallback", False)),
              "utterance_ms": {}, "blocks": []}
     if not events or end is None:
         return stats, words
@@ -375,9 +409,19 @@ def score_one(row, events, mode="V4-MFA", valid=valid_char, tokenizer=None):
             u["drain_after_eof"] = max(0, deltas[-1]["visible_ms"] - eof)
             u["close"] = final.get("close_ms", end - max(eof, deltas[-1]["visible_ms"]))
             u["flush"] = final.get("flush_ms")
-    stats["compute_ms"] = {name: sum(d.get(name, 0) for d in deltas)
-                           for name in ("encode_ms", "project_ms", "prefill_ms", "decode_ms", "wait_ms")
-                           if any(name in d for d in deltas)}
+    stage_names = ("encode_ms", "frontend_ms", "encoder_ms", "project_ms", "prefill_ms",
+                   "decode_ms", "wait_ms", "consumer_ms")
+    stats["compute_ms"] = {}
+    for name in stage_names:
+        if any(name in d for d in deltas) or f"tail_{name}" in final:
+            total_stage = sum(d.get(name, 0.0) for d in deltas)
+            if name in ("encode_ms", "frontend_ms", "encoder_ms"):
+                total_stage += float(final.get(f"tail_{name}", 0.0) or 0.0)
+            elif name == "consumer_ms":
+                total_stage += float(final.get("consumer_ms", 0.0) or 0.0)
+            stats["compute_ms"][name] = total_stage
+        elif not deltas and name in final and final.get(name) is not None:
+            stats["compute_ms"][name] = float(final[name])
     for k, d in enumerate(deltas):
         empty = not d["text_ids"]
         counts["empty_blocks"] += empty
@@ -388,10 +432,16 @@ def score_one(row, events, mode="V4-MFA", valid=valid_char, tokenizer=None):
             counts[f"ref_{kind}"] += 1
             counts[f"empty_on_{kind}"] += empty
         if paced:
-            stats["blocks"].append({"chunk": k + 1, "packet_id": d.get("packet_id"),
-                                    "transport": d["received_ms"] - d["ready_sample"] / 16,
-                                    "queue": d["start_ms"] - d["received_ms"],
-                                    "compute_to_visible": d["visible_ms"] - d["start_ms"]})
+            blk = {
+                "chunk": k + 1, "packet_id": d.get("packet_id"),
+                "transport": d["received_ms"] - d["ready_sample"] / 16,
+                "queue": d["start_ms"] - d["received_ms"],
+                "compute_to_visible": d["visible_ms"] - d["start_ms"],
+            }
+            if "committed_ms" in d:
+                blk["compute_to_committed"] = d["committed_ms"] - d["start_ms"]
+                blk["consumer_publish"] = d["visible_ms"] - d["committed_ms"]
+            stats["blocks"].append(blk)
     counts["blocks"] = len(deltas)
     stats["counts"] = dict(counts)
     return stats, words
@@ -490,6 +540,24 @@ def summarize(utterances, words):
                 sum(0 <= w["visible_ms"] <= budget for w in measured), len(reliable))
                for budget in (500, 1000)},
         }
+    wait_chunks_vals = [w["wait_chunks"] for w in words if w["op"] == "C" and "wait_chunks" in w]
+    n_wc = len(wait_chunks_vals)
+    wait_chunk_hist = {
+        "n": n_wc,
+        "early_lt0": sum(x < 0 for x in wait_chunks_vals),
+        "exact_0": sum(x == 0 for x in wait_chunks_vals),
+        "wait_1": sum(x == 1 for x in wait_chunks_vals),
+        "wait_2": sum(x == 2 for x in wait_chunks_vals),
+        "wait_ge3": sum(x >= 3 for x in wait_chunks_vals),
+        "rates": {
+            "early_lt0": ratio(sum(x < 0 for x in wait_chunks_vals), n_wc),
+            "exact_0": ratio(sum(x == 0 for x in wait_chunks_vals), n_wc),
+            "wait_1": ratio(sum(x == 1 for x in wait_chunks_vals), n_wc),
+            "wait_2": ratio(sum(x == 2 for x in wait_chunks_vals), n_wc),
+            "wait_ge3": ratio(sum(x >= 3 for x in wait_chunks_vals), n_wc),
+        },
+    }
+    block_metric_keys = ("transport", "queue", "compute_to_visible", "compute_to_committed", "consumer_publish")
     report = {
         "utterances": len(utterances), "paced_utterances": n_paced,
         "wer": errors(counts, n),
@@ -505,12 +573,15 @@ def summarize(utterances, words):
                              for kind in ("speech", "empty")},
         "decode_failures": sum(bool(u["errors"]) for u in utterances),
         "decode_failure_reasons": dict(Counter(e for u in utterances for e in set(u["errors"]))),
+        "backend_fallbacks": sum(bool(u.get("backend_fallback")) for u in utterances),
+        "config_sha256": next((u.get("config_sha256") for u in utterances if u.get("config_sha256")), None),
         "alignment_failures": dict(Counter(u["timing_error"] for u in utterances if u["timing_error"])),
         "raw_eos_hit_rate": ratio(sum(eos), len(eos)),
         "raw_eos_predictions": len(eos),
         "unmeasured_utterances": len(utterances) - n_paced - len(unpaced),
         "word_ms": word_distributions([w for w in words if w["op"] == "C"]),
-        "block_ms": {k: distribution(b[k] for b in blocks) for k in ("transport", "queue", "compute_to_visible")},
+        "model_wait_chunks": wait_chunk_hist,
+        "block_ms": {k: distribution(b.get(k) for b in blocks) for k in block_metric_keys},
         "utterance_ms": {k: distribution(u["utterance_ms"].get(k) for u in utterances)
                          for k in ("eof_to_final", "audio_end_to_final", "last_reference_word_to_final",
                                    "first_nonempty", "last_nonempty", "drain_after_eof", "close", "flush")},
@@ -598,14 +669,21 @@ def select_dev(argv):
             delay = s["word_ms"]["visible_ms"]["p95"]
             if delay is None or not math.isfinite(delay):
                 reasons.append(f"{split}: missing confirmed-word timing")
+            if s.get("backend_fallbacks", 0):
+                reasons.append(f"{split}: backend_fallbacks measured {s.get('backend_fallbacks')}")
             splits[split] = {"official": official, "threshold_measurements": values, "visible_p95_ms": delay,
                              "run_id": s["run_id"], "checkpoint_sha256": s.get("checkpoint_sha256"),
+                             "config_sha256": s.get("config_sha256"),
                              "source": str(path), "sha256": sha256(path)}
         paired = len(splits) == 2
         for key in ("run_id", "checkpoint_sha256"):
             values = {part[key] for part in splits.values()}
             if paired and (len(values) != 1 or not all(values)):
                 reasons.append(f"{key} missing or differs between splits")
+        if paired:
+            cfgs = {part.get("config_sha256") for part in splits.values()}
+            if any(cfgs) and (len(cfgs) != 1 or None in cfgs):
+                reasons.append("config_sha256 differs between splits")
         reports[name] = {"splits": splits, "rejected": reasons,
                          "combined_errors": errors_total if paired else None,
                          "combined_N": total if paired else None,

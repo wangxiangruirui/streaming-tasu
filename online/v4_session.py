@@ -85,7 +85,8 @@ class Session:
     @torch.inference_mode()
     def __init__(self, model, uid, run_id, *, use_cache=True, max_tokens=32,
                  max_cache=8192, pace=False, trace_id=None, config_sha256=None,
-                 checkpoint_sha256=None, clock=None, decoder=None, fast_engine=None):
+                 checkpoint_sha256=None, clock=None, decoder=None, fast_engine=None,
+                 requested_backend=None, packet_samples=None, extra_config=None):
         if max_tokens < 0 or max_cache < 1 or model.wait_id == model.eos_id:
             raise ValueError("invalid generation limits or stop ids")
         self.now = clock or _clock()
@@ -97,19 +98,28 @@ class Session:
         special = set(tokenizer.all_special_ids) | {self.eos, getattr(tokenizer, "pad_token_id", None)}
         self.forbidden = sorted(i for i in special if i is not None and 0 <= i < self.vocab_size)
         self.mask = None
-        backend = "native" if use_cache else "reference"
+        actual_backend = "native" if use_cache else "reference"
         if fast_engine is not None:
             if not use_cache or decoder is not None:
                 raise ValueError("FastQwenEngine requires an exclusive cached decoder")
-            backend = "fused-ge" if fast_engine.compiled_step_fn else "fused-eager"
+            actual_backend = "fused-ge" if fast_engine.compiled_step_fn else "fused-eager"
             decoder = fast_engine.open_stream(self.wait, max_cache=max_cache)
+        req_backend = requested_backend or actual_backend
+        backend_fallback = req_backend != actual_backend
         self.decoder = decoder if decoder is not None else CachedDecoder(model, use_cache, max_cache)
         if not config_sha256:
-            cfg = [PROTOCOL, self.wait, self.eos, max_tokens, max_cache, backend, pace]
-            config_sha256 = hashlib.sha256(json.dumps(cfg).encode()).hexdigest()
-        self.meta = dict(id=uid, run_id=run_id, protocol=PROTOCOL, trace_id=trace_id or f"{run_id}/{uid}",
-                         config_sha256=config_sha256, paced=pace, replay_paced=pace,
-                         use_cache=use_cache, backend=backend)
+            cfg = [
+                PROTOCOL, self.wait, self.eos, max_tokens, max_cache,
+                req_backend, actual_backend, pace, packet_samples, extra_config,
+            ]
+            config_sha256 = hashlib.sha256(json.dumps(cfg, sort_keys=True).encode()).hexdigest()
+        self.meta = dict(
+            id=uid, run_id=run_id, protocol=PROTOCOL, trace_id=trace_id or f"{run_id}/{uid}",
+            config_sha256=config_sha256, paced=pace, replay_paced=pace,
+            use_cache=use_cache, backend=actual_backend,
+            requested_backend=req_backend, actual_backend=actual_backend,
+            backend_fallback=backend_fallback,
+        )
         if checkpoint_sha256 is not None:
             self.meta["checkpoint_sha256"] = checkpoint_sha256
         self.text_ids = []
@@ -117,6 +127,7 @@ class Session:
         self.frames = self.chunks = self.masked_count = 0
         self.closed = False
         self.error = None
+        self._delta_events = []
         self.visible = []
         self.last_nonempty_ms = None
         self.device = torch.device("cpu")
@@ -204,7 +215,7 @@ class Session:
         del event["pending_ids"]
 
     def commit(self, block, *, packet_id=0, received_ms=None, start_ms=None,
-               encode_ms=0.0, batch_index=0):
+               encode_ms=0.0, frontend_ms=0.0, encoder_ms=0.0, batch_index=0):
         if self.closed:
             raise ValueError("block_after_eof")
         start = self.now() if start_ms is None else start_ms
@@ -217,11 +228,13 @@ class Session:
         self.chunks += 1
         event = dict(self.meta, type="delta", chunk=block.chunk, frames=self.frames,
                      frame_start=block.frame_start, frame_count=block.frame_count,
-                     ready_sample=block.ready_sample, core_end_sample=block.core_end_sample,
+                     ready_sample=block.ready_sample, ready_ms=block.ready_sample / 16.0,
+                     core_end_sample=block.core_end_sample,
                      packet_id=packet_id, batch_index=batch_index, is_flush=bool(block.is_flush),
                      audio_rows=len(block.compressed_probs), boundary_repeat=bool(block.boundary_repeat),
                      received_ms=received, start_ms=start, queue_ms=start - received,
-                     encode_ms=encode_ms, kv_before=self.decoder.length, raw_top_ids=[],
+                     encode_ms=encode_ms, frontend_ms=frontend_ms, encoder_ms=encoder_ms,
+                     kv_before=self.decoder.length, raw_top_ids=[],
                      masked_count=0, pending_ids=[], text_ids=[], delta_text="", text=self.text)
         if self.error is None:
             try:
@@ -231,14 +244,19 @@ class Session:
         if self.error is not None:
             event.update(status="error", error=self.error, stop="aborted")
         event.update(kv_after=self.decoder.length, predictions=len(event["raw_top_ids"]))
-        event["visible_ms"] = self.now()
-        self.visible.append(event["visible_ms"])
+        committed = self.now()
+        event["committed_ms"] = committed
+        event["visible_ms"] = committed
+        event["consumer_ms"] = 0.0
+        self._delta_events.append(event)
+        self.visible.append(committed)
         if event["text_ids"]:
-            self.last_nonempty_ms = event["visible_ms"]
+            self.last_nonempty_ms = committed
         return event
 
     @torch.inference_mode()
-    def finish(self, audio_samples, eof_received_ms=None, *, packet_id=0, flush_start_ms=None):
+    def finish(self, audio_samples, eof_received_ms=None, *, packet_id=0, flush_start_ms=None,
+               tail_encode_ms=0.0, tail_frontend_ms=0.0, tail_encoder_ms=0.0):
         if self.closed:
             return None
         self.closed = True
@@ -246,12 +264,15 @@ class Session:
         received = start if eof_received_ms is None else eof_received_ms
         if audio_samples > 0 and self.frames == 0:
             self.error = self.error or "no_acoustic_frames"
+        last_nonempty = next((e["visible_ms"] for e in reversed(self._delta_events) if e["text_ids"]), None)
         event = dict(self.meta, type="final", audio_samples=audio_samples, packet_id=packet_id,
                      eof_received_ms=received, kv_before=self.decoder.length, text=self.text,
                      text_ids=list(self.text_ids), chunks=self.chunks, frames=self.frames,
                      raw_eos_hit=None, masked_count=self.masked_count, prompt_ms=self.prompt_ms,
-                     pending_blocks_at_eof=sum(t >= received for t in self.visible),
-                     last_nonempty_ms=self.last_nonempty_ms,
+                     tail_encode_ms=tail_encode_ms, tail_frontend_ms=tail_frontend_ms,
+                     tail_encoder_ms=tail_encoder_ms,
+                     pending_blocks_at_eof=sum(e["visible_ms"] >= received for e in self._delta_events),
+                     last_nonempty_ms=last_nonempty,
                      flush_ms=None if flush_start_ms is None else start - flush_start_ms)
         if self.error is None:
             try:
@@ -273,14 +294,18 @@ class Session:
         event["kv_after"] = self.decoder.length
         self.decoder.close()
         self.mask = None
-        event["final_ms"] = self.now()
-        event["close_ms"] = event["final_ms"] - start
+        done_ms = self.now()
+        event["final_committed_ms"] = done_ms
+        event["final_ms"] = done_ms
+        event["consumer_ms"] = 0.0
+        event["close_ms"] = done_ms - start
         return event
 
 
 def replay(model, acoustic, wave, uid, run_id, *, pace=False, packet_samples=320,
            use_cache=True, max_tokens=32, max_cache=8192, trace_id=None,
-           config_sha256=None, checkpoint_sha256=None, decoder=None, fast_engine=None):
+           config_sha256=None, checkpoint_sha256=None, decoder=None, fast_engine=None,
+           clock=None, requested_backend=None, extra_config=None):
     """Yield consumer events for mono 16 kHz audio. Input arrival is timed by a
     producer independent of model work. Packet sizes may be a fixed int or cycle.
     """
@@ -288,7 +313,7 @@ def replay(model, acoustic, wave, uid, run_id, *, pace=False, packet_samples=320
     sizes = [packet_samples] if isinstance(packet_samples, int) else list(packet_samples)
     if wave.ndim != 1 or not sizes or any(not isinstance(s, int) or s <= 0 for s in sizes):
         raise ValueError("expected mono PCM and positive integer packet sizes")
-    now = _clock()
+    now = clock or _clock()
     stop = threading.Event()
     arrivals = queue.SimpleQueue()
 
@@ -320,9 +345,11 @@ def replay(model, acoustic, wave, uid, run_id, *, pace=False, packet_samples=320
         session = Session(model, uid, run_id, use_cache=use_cache, max_tokens=max_tokens,
                           max_cache=max_cache, pace=pace, trace_id=trace_id, decoder=decoder,
                           config_sha256=config_sha256, checkpoint_sha256=checkpoint_sha256,
-                          clock=now, fast_engine=fast_engine)
+                          clock=now, fast_engine=fast_engine, requested_backend=requested_backend,
+                          packet_samples=sizes, extra_config=extra_config)
         stream = iter(arrivals.get, None) if pace else packets()
         acoustic_failed = False
+        acc_encode_ms = acc_frontend_ms = acc_encoder_ms = 0.0
         for packet_id, pcm, end, final, received in stream:
             start = now()
             blocks = []
@@ -335,16 +362,38 @@ def replay(model, acoustic, wave, uid, run_id, *, pace=False, packet_samples=320
                 except (ValueError, RuntimeError, IndexError, OverflowError) as exc:
                     acoustic_failed = True
                     session.error = session.error or f"acoustic: {exc}"
-            encode_ms = now() - start
+            pkt_ms = now() - start
+            fe_ms = getattr(acoustic, "last_frontend_ms", None)
+            en_ms = getattr(acoustic, "last_encoder_ms", None)
+            if fe_ms is not None and en_ms is not None:
+                acc_frontend_ms += float(fe_ms)
+                acc_encoder_ms += float(en_ms)
+                acc_encode_ms += pkt_ms
+            else:
+                if blocks:
+                    acc_encoder_ms += pkt_ms
+                else:
+                    acc_frontend_ms += pkt_ms
+                acc_encode_ms += pkt_ms
             for i, block in enumerate(blocks):
                 if block.ready_sample > end or (block.is_flush and not final):
                     session.error = session.error or "unavailable_acoustic_context"
                 # One encoder invocation can serve several sequential backend calls.
-                yield session.commit(block, packet_id=packet_id, received_ms=received,
-                                     start_ms=start, encode_ms=encode_ms if i == 0 else 0.0,
-                                     batch_index=i)
+                yield session.commit(
+                    block, packet_id=packet_id, received_ms=received, start_ms=start,
+                    encode_ms=acc_encode_ms if i == 0 else 0.0,
+                    frontend_ms=acc_frontend_ms if i == 0 else 0.0,
+                    encoder_ms=acc_encoder_ms if i == 0 else 0.0,
+                    batch_index=i,
+                )
+            if blocks:
+                acc_encode_ms = acc_frontend_ms = acc_encoder_ms = 0.0
             if final:
-                yield session.finish(end, received, packet_id=packet_id, flush_start_ms=start)
+                yield session.finish(
+                    end, received, packet_id=packet_id, flush_start_ms=start,
+                    tail_encode_ms=acc_encode_ms, tail_frontend_ms=acc_frontend_ms,
+                    tail_encoder_ms=acc_encoder_ms,
+                )
                 return
         raise RuntimeError("audio_input_ended_without_eof")
     finally:

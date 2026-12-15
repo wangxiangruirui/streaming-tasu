@@ -91,11 +91,22 @@ def save_snapshot(parent, raw, optimizer, scheduler, info, progress, rank, world
     return dest
 
 
+def _identity_matches(saved: dict, current: dict, *, allow_legacy_no_qwen_weights: bool = False) -> bool:
+    if saved == current:
+        return True
+    if (allow_legacy_no_qwen_weights
+            and isinstance(saved, dict) and isinstance(current, dict)
+            and "qwen_weight_files" not in saved and "qwen_weight_files" in current):
+        return saved == {k: v for k, v in current.items() if k != "qwen_weight_files"}
+    return False
+
+
 def load_snapshot(path, raw, identity, *, training=None):
     path = Path(path)
     meta = json.loads((path / "snapshot.json").read_text(encoding="utf8"))
     if (meta["protocol"] != PROTOCOL or meta["mapping"] != raw.mapping
-            or meta["identity"] != identity or not meta["run_id"]):
+            or not _identity_matches(meta["identity"], identity, allow_legacy_no_qwen_weights=(training is None))
+            or not meta["run_id"]):
         raise ValueError("protocol, initialization or control mapping mismatch")
     def verify(name):
         if meta["files"].get(name) != sha256(path / name):
@@ -133,7 +144,8 @@ def make_batch(rows, raw, frontend, encoder):
     return batch
 
 
-def train(args, raw, frontend, encoder, work, identity, rank, world, *, batch_builder=make_batch):
+def train(args, raw, frontend, encoder, work, identity, rank, world, *,
+          batch_builder=make_batch, on_resume_verified=None):
     if encoder is not None:
         mod = getattr(encoder, "model", encoder)
         if mod.training or any(p.requires_grad for p in mod.parameters()):
@@ -165,8 +177,11 @@ def train(args, raw, frontend, encoder, work, identity, rank, world, *, batch_bu
         resume_path = Path(args.resume)
         if resume_path.resolve().parent != (work / "checkpoints").resolve():
             raise ValueError("resume only from the same run directory")
-        progress = load_snapshot(resume_path, raw, identity,
-                                 training=(info, optimizer, scheduler, rank))["progress"]
+        meta = load_snapshot(resume_path, raw, identity,
+                             training=(info, optimizer, scheduler, rank))
+        progress = meta["progress"]
+        if on_resume_verified is not None and rank == 0:
+            on_resume_verified(meta)
     if args.stop_after and args.stop_after <= progress["step"]:
         raise ValueError("--stop-after must exceed the restored update")
     if progress["step"] >= total:

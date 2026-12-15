@@ -251,13 +251,25 @@ class TestV4Data(unittest.TestCase):
                 self.assertEqual(row["words"][-1]["end_ms"], dec_n // 16)
                 self.assertEqual(row["words"][-1]["orig_end_ms"], end_ms)
 
-        # Diff > 16, negative diff, or non-16-aligned decoded length MUST still fail strictly
-        for mfa_n, dec_n in [(24977, 24960), (24960, 24961), (24962, 24961)]:
+        # Unobserved diff (e.g. 7), diff > 16, negative diff, or non-16-aligned decoded length MUST fail strictly
+        for mfa_n, dec_n in [(24967, 24960), (24977, 24960), (24960, 24961), (24962, 24961)]:
             row = fixture("hello", [("HELLO", 10, 600)], n=mfa_n)
             alignment = dict(transcript="HELLO", words=row["words"],
                              num_samples=mfa_n, sample_rate=16000, channels=1)
             with self.assertRaisesRegex(ValueError, "untrusted audio length"):
                 data._check_row(row, alignment, tok, lambda ref: range(dec_n))
+
+        # Explicit per-utterance proof manifest rejects unlisted keys and pins prefix_sha256 when listed
+        row = fixture("hello", [("HELLO", 10, 600)], n=24961)
+        alignment = dict(transcript="HELLO", words=row["words"],
+                         num_samples=24961, sample_rate=16000, channels=1)
+        with self.assertRaisesRegex(ValueError, "untrusted audio length"):
+            data._check_row(dict(row), alignment, tok, lambda ref: range(24960), trim_proofs={})
+        proofs = {"11-22-0001": {"mfa_num_samples": 24961, "decoded_num_samples": 24960,
+                                 "start_shift_samples": 0, "prefix_sha256": "deadbeef"}}
+        r_ok = dict(row)
+        data._check_row(r_ok, alignment, tok, lambda ref: range(24960), trim_proofs=proofs)
+        self.assertEqual(r_ok["audio_transform"]["prefix_sha256"], "deadbeef")
 
 
 if __name__ == "__main__":

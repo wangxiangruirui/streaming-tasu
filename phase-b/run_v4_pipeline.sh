@@ -60,6 +60,14 @@ case "$MODE" in
       --check-only "$@"
     ;;
 
+  check-off)
+    MANIFEST=${1:?Missing MANIFEST}
+    OUT=${2:?Missing OUT_JSON}
+    COUNT=${3:-32}
+    python -u "$ROOT/online/verify_off_parity.py" \
+      --manifest "$MANIFEST" --count "$COUNT" --output "$OUT"
+    ;;
+
   smoke)
     RUN_ID=${1:?Missing RUN_ID}
     MANIFEST=${2:?Missing MANIFEST}

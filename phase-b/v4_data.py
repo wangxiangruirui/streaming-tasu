@@ -24,6 +24,8 @@ REP = ROOT.parent.parent / "tasu-reproduction"
 QWEN = Path("/aistor/sjtu/hpc_stor01/home/yangyi/model/Qwen2.5-1.5B-Instruct")
 PILOT = Path(__file__).with_name("v4_pilot.json")
 RATE, CHUNK, STRIDE, RIGHT = 16000, 11, 960, 1
+# Observed Kaldi .ark trailing-trim sample differences (<= 1 ms, verified bit-exact at shift=0).
+PROVEN_TRIM_DIFFS = frozenset((1, 15, 16))
 # librispeech-word-timestamps-v1/json, FULL_RUN_REPORT.md
 EXPECTED = {
     "train-clean-100": (28539, 990101, "53d99d6af899742daeaaa3ff9b2cb8749d8e07e38d525ed4a1852f6c2ae8bb40"),
@@ -322,7 +324,7 @@ def _line(file, row):
     file.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
 
 
-def _check_row(row, alignment, tokenizer, read_pcm, decoded_samples=None):
+def _check_row(row, alignment, tokenizer, read_pcm, decoded_samples=None, trim_proofs=None):
     t_man = normalize(row["target"])
     t_mfa = normalize(alignment["transcript"])
     if t_man != t_mfa:
@@ -335,9 +337,22 @@ def _check_row(row, alignment, tokenizer, read_pcm, decoded_samples=None):
     n = len(read_pcm(row["path"])) if decoded_samples is None else decoded_samples
     row["decoded_num_samples"] = n
     diff = mfa_n - n
-    if 0 < diff <= 16 and n > 0 and n % 16 == 0:
-        # Proven 0-shift trailing trim (1/15/16 samples <= 1 ms) in Ascend Kaldi .ark exports:
-        # verified bit-exact SHA-256 prefix match against original LibriSpeech FLAC waveforms.
+    proof = None if trim_proofs is None else trim_proofs.get(row["key"])
+    proof_ok = (
+        diff in PROVEN_TRIM_DIFFS and n > 0 and n % 16 == 0
+        and (
+            trim_proofs is None
+            or (
+                proof is not None
+                and proof.get("mfa_num_samples") == mfa_n
+                and proof.get("decoded_num_samples") == n
+                and proof.get("start_shift_samples", 0) == 0
+            )
+        )
+    )
+    if proof_ok:
+        # Proven 0-shift trailing trim restricted strictly to observed diffs {1, 15, 16} (<= 1 ms)
+        # in Ascend Kaldi .ark exports; optional per-utterance proof manifest further pins prefix hashes.
         clamped = False
         if words and words[-1]["end_ms"] * 16 > n:
             if words[-1]["end_ms"] * 16 - n <= 16 and words[-1]["start_ms"] * 16 < n:
@@ -346,7 +361,7 @@ def _check_row(row, alignment, tokenizer, read_pcm, decoded_samples=None):
                 words[-1]["end_ms"] = n // 16
                 clamped = True
         row["mfa_num_samples"] = mfa_n
-        row["audio_transform"] = {
+        transform = {
             "type": "proven_trailing_trim",
             "start_shift_samples": 0,
             "mfa_num_samples": mfa_n,
@@ -354,6 +369,9 @@ def _check_row(row, alignment, tokenizer, read_pcm, decoded_samples=None):
             "trimmed_tail_samples": diff,
             "last_word_end_clamped_ms": 1 if clamped else 0,
         }
+        if proof is not None and proof.get("prefix_sha256"):
+            transform["prefix_sha256"] = proof["prefix_sha256"]
+        row["audio_transform"] = transform
         effective_n = n
     else:
         effective_n = mfa_n
@@ -418,6 +436,17 @@ def audit(args, report, tokenizer, read_pcm):
     shortrun_count = getattr(args, "shortrun_count", 0) or 0
     workers = max(1, int(getattr(args, "workers", 1) or 1))
     allow_missing = int(getattr(args, "allow_missing_train_manifest", 0) or 0)
+    trim_proof_path = getattr(args, "trim_proof_manifest", None)
+    trim_proofs = None
+    if trim_proof_path is not None:
+        trim_proofs = {}
+        for line in Path(trim_proof_path).read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                item = json.loads(line)
+                trim_proofs[item["key"]] = item
+        report["trim_proof_manifest"] = {"path": str(Path(trim_proof_path).resolve()),
+                                         "sha256": sha256(Path(trim_proof_path)),
+                                         "count": len(trim_proofs)}
     clean100_rows = []
     pool = ThreadPoolExecutor(max_workers=workers) if workers > 1 else None
     try:
@@ -466,7 +495,8 @@ def audit(args, report, tokenizer, read_pcm):
                             try:
                                 if err is not None:
                                     raise err
-                                plan = _check_row(row, a, tokenizer, read_pcm, decoded_samples=n)
+                                plan = _check_row(row, a, tokenizer, read_pcm,
+                                                  decoded_samples=n, trim_proofs=trim_proofs)
                             except (ValueError, KeyError, OSError, RuntimeError, UnicodeError) as exc:
                                 row.update(timing_valid=False, timing_error=str(exc))
                                 stats["invalid_timing_or_text"] += 1
@@ -564,6 +594,8 @@ def main():
                     help="Max training-split MFA rows allowed to be absent from --train-manifest")
     ap.add_argument("--workers", type=int, default=1,
                     help="Parallel audio decode threads (bit-identical output to 1)")
+    ap.add_argument("--trim-proof-manifest", type=Path, default=None,
+                    help="Optional JSONL pinning verified per-utterance trailing trims and prefix hashes")
     args = ap.parse_args()
     args.out.mkdir(parents=True, exist_ok=False)
     report = dict(protocol="interleave-v1", status="failed", seed=args.seed, files={})

@@ -40,7 +40,7 @@ from tasu_v31_acoustic import (
     load_acoustic,
     read_pcm,
 )
-from v4_checks import check_real
+from v4_checks import DEFAULT_CACHE_THRESHOLDS, check_real
 from v4_data import IndexedManifest
 from v4_manifest import (
     ACOUSTIC_CKPT,
@@ -52,7 +52,7 @@ from v4_manifest import (
     write_run_manifest,
 )
 from v4_model import FULL, V4, build_model
-from v4_train import DEFAULT_LR, train
+from v4_train import DEFAULT_LR, load_snapshot, train
 
 
 def seed_all(seed: int, device: torch.device) -> None:
@@ -109,10 +109,24 @@ def parse_args(argv=None):
     ap.add_argument("--lr-control", type=float, default=DEFAULT_LR["control"])
     ap.add_argument("--device", default=None)
     ap.add_argument("--check-only", action="store_true", help="Freeze manifest and run Step 2 check_real only")
+    ap.add_argument("--check-snapshot", type=Path, default=None,
+                    help="Optional trained v4 snapshot dir to load before --check-only")
     ap.add_argument("--pre-check", action="store_true", help="Run check_real on utterance 0 before step 0")
     ap.add_argument("--check-count", type=int, default=1, help="Utterances to verify in --check-only mode")
     ap.add_argument("--check-fast", action="store_true",
-                    help="In --check-only mode, also merge LoRA and verify FastQwenEngine cache parity")
+                    help="In --check-only mode, merge LoRA and verify FastQwenEngine eager cache parity")
+    ap.add_argument("--check-fast-ge", action="store_true",
+                    help="In --check-only mode, merge LoRA and verify compiled torchair GE FastQwenEngine parity")
+    ap.add_argument("--max-logit-delta", type=float, default=DEFAULT_CACHE_THRESHOLDS["max_native_logit_delta"])
+    ap.add_argument("--max-fast-logit-delta", type=float, default=DEFAULT_CACHE_THRESHOLDS["max_fast_logit_delta"])
+    ap.add_argument("--max-masked-top1-rate", type=float, default=DEFAULT_CACHE_THRESHOLDS["max_masked_top1_rate"])
+    ap.add_argument("--tie-margin", type=float, default=DEFAULT_CACHE_THRESHOLDS["tie_margin"])
+    ap.add_argument("--max-confident-wait-disagreements", type=int,
+                    default=DEFAULT_CACHE_THRESHOLDS["max_confident_wait_disagreements"])
+    ap.add_argument("--max-eos-disagreements", type=int, default=DEFAULT_CACHE_THRESHOLDS["max_eos_disagreements"])
+    ap.add_argument("--max-free-run-block-mismatch-rate", type=float,
+                    default=DEFAULT_CACHE_THRESHOLDS["max_free_run_block_mismatch_rate"])
+    ap.add_argument("--max-free-run-mismatches", type=int, default=None)
     ap.add_argument("--post-replay", type=int, default=0,
                     help="After training, run model-history chunk replay on first N manifest rows (rank 0)")
     ap.add_argument("--max-tokens", type=int, default=32)
@@ -192,10 +206,10 @@ def main(argv=None) -> int:
             device,
             seed=args.seed,
         )
-        if rank == 0:
+        argv_full = [sys.executable, __file__, *(sys.argv[1:] if argv is None else argv)]
+        if rank == 0 and not args.resume:
             manifest_path = write_run_manifest(
-                work, args.run_id, args.experiment, args, identity, sources, raw, world,
-                [sys.executable, __file__, *(sys.argv[1:] if argv is None else argv)],
+                work, args.run_id, args.experiment, args, identity, sources, raw, world, argv_full,
             )
             print(f"MANIFEST {manifest_path}", flush=True)
             print("INIT_SOURCES", json.dumps(sources, ensure_ascii=False), flush=True)
@@ -206,17 +220,43 @@ def main(argv=None) -> int:
 
         if args.check_only:
             if rank == 0:
+                if args.check_snapshot is not None:
+                    snap_meta = load_snapshot(args.check_snapshot, raw, identity)
+                    print("CHECK_SNAPSHOT_LOADED", args.check_snapshot, snap_meta["progress"], flush=True)
                 data = IndexedManifest(args.manifest)
                 fast_engine = None
-                if args.check_fast:
+                fast_eager_engine = None
+                if args.check_fast or args.check_fast_ge:
                     from npu_fast_qwen import FastQwenEngine
                     raw.merge_lora()
                     fast_engine = FastQwenEngine(
-                        raw.llm, raw.tokenizer, max_batch_size=1, max_cache_len=4096, compile_graph=False
+                        raw.llm, raw.tokenizer, max_batch_size=1, max_cache_len=4096,
+                        compile_graph=bool(args.check_fast_ge),
                     )
+                    if args.check_fast_ge:
+                        fast_engine.warmup(warmup_rescore=False)
+                        fast_eager_engine = FastQwenEngine(
+                            raw.llm, raw.tokenizer, max_batch_size=1, max_cache_len=4096,
+                            compile_graph=False,
+                        )
+                thresholds = {
+                    "max_recompute_logit_delta": float(args.max_logit_delta),
+                    "max_native_logit_delta": float(args.max_logit_delta),
+                    "max_fast_logit_delta": float(args.max_fast_logit_delta),
+                    "tie_margin": float(args.tie_margin),
+                    "max_masked_top1_rate": float(args.max_masked_top1_rate),
+                    "max_confident_wait_disagreements": int(args.max_confident_wait_disagreements),
+                    "max_eos_disagreements": int(args.max_eos_disagreements),
+                    "max_free_run_block_mismatch_rate": float(args.max_free_run_block_mismatch_rate),
+                    "max_free_run_block_mismatches": args.max_free_run_mismatches,
+                }
                 reports = []
                 for idx in range(min(args.check_count, len(data))):
-                    reports.append(check_real(data[idx], raw, frontend, encoder, fast_engine=fast_engine))
+                    reports.append(
+                        check_real(data[idx], raw, frontend, encoder,
+                                   fast_engine=fast_engine, fast_eager_engine=fast_eager_engine,
+                                   thresholds=thresholds, run_free_run=True, max_tokens=args.max_tokens)
+                    )
                 data.close()
                 out_path = work / "checks/real_check.json"
                 out_path.write_text(json.dumps(reports, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -230,16 +270,30 @@ def main(argv=None) -> int:
                         "future_audio": r.get("future_audio"),
                         "future_sequence": r.get("future_sequence"),
                         "initial_stop_logits": r.get("initial_stop_logits"),
-                        "cache": r["cache"],
+                        "cache": {
+                            k: {kk: vv for kk, vv in v.items() if kk != "disagreement_details"}
+                            for k, v in r["cache"].items()
+                        },
+                        "free_run": r.get("free_run"),
+                        "gate": r["gate"],
                     }
                     for r in reports
                 ]
+                all_failures = [
+                    f"{r['id']}: {msg}"
+                    for r in reports
+                    for msg in r["gate"]["failures"]
+                ]
+                if all_failures:
+                    print("REAL_CHECK_FAILED", json.dumps({"failures": all_failures, "reports": compact},
+                                                          ensure_ascii=False), flush=True)
+                    return 1
                 print("REAL_CHECK_OK", json.dumps(compact, ensure_ascii=False), flush=True)
             return 0
 
         if args.pre_check and rank == 0 and args.experiment == V4:
             data = IndexedManifest(args.manifest)
-            pre = check_real(data[0], raw, frontend, encoder)
+            pre = check_real(data[0], raw, frontend, encoder, run_free_run=False)
             data.close()
             (work / "checks/pre_check.json").write_text(
                 json.dumps(pre, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
@@ -249,9 +303,18 @@ def main(argv=None) -> int:
         if world > 1:
             dist.barrier()
 
+        def _record_verified_resume(_meta):
+            attempt_path = write_run_manifest(
+                work, args.run_id, args.experiment, args, identity, sources, raw, world, argv_full,
+            )
+            print(f"RESUME_VERIFIED {attempt_path}", flush=True)
+
         # Re-seed right before training loop so pre_check never shifts training RNG.
         seed_all(args.seed + rank, device)
-        final_snap = train(args, raw, frontend, encoder, work, identity, rank, world)
+        final_snap = train(
+            args, raw, frontend, encoder, work, identity, rank, world,
+            on_resume_verified=_record_verified_resume if args.resume else None,
+        )
         if rank == 0:
             print(f"TRAIN_DONE {final_snap}", flush=True)
             if args.post_replay > 0 and args.experiment == V4:

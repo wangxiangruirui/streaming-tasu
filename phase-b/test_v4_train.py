@@ -172,6 +172,71 @@ class TestV4Train(unittest.TestCase):
                             0, 1, batch_builder=_mock_batch_builder)
             self.assertTrue((dest / "snapshot.json").is_file())
 
+    def test_compare_logits_exercises_append_token_and_enforces_hard_gates(self):
+        sys.path.insert(0, str(PHASE_B.parent / "online"))
+        import v4_checks as vc
+        from npu_fast_qwen import FastQwenEngine
+
+        m = build_tiny_interleaved(vm.V4, seed=29).eval()
+        m.merge_lora()
+        fast = FastQwenEngine(m.llm, m.tokenizer, max_batch_size=1, max_cache_len=128, compile_graph=False)
+        blocks = [torch.softmax(torch.randn(2, 8), dim=-1), torch.softmax(torch.randn(1, 8), dim=-1)]
+        groups = [[101, 102], [103]]
+        x = m.examples([(blocks, groups)])[0]
+        cache = vc.compare_logits(m, x, fast_engine=fast)
+        # Ordinary text tokens must go through FastQwenStream.append_token (_run_step)
+        self.assertEqual(cache["fast"]["append_token_steps"], 3)
+        self.assertEqual(cache["fast"]["wait_decision_disagreements"], 0)
+        self.assertEqual(cache["fast"]["eos_decision_disagreements"], 0)
+        self.assertLess(cache["fast"]["max_abs_delta"], 1e-3)
+        gate_ok = vc.evaluate_cache_gates(cache)
+        self.assertTrue(gate_ok["passed"], gate_ok)
+
+        # Violating any gate must fail loudly
+        bad_cache = dict(cache, fast=dict(cache["fast"], confident_wait_disagreements=1))
+        gate_bad = vc.evaluate_cache_gates(bad_cache)
+        self.assertFalse(gate_bad["passed"])
+        self.assertTrue(any("confident_wait_disagreements" in f for f in gate_bad["failures"]))
+
+        bad_ge = dict(cache, fast=dict(cache["fast"], ge_vs_eager_max_abs_delta=1.5))
+        gate_ge = vc.evaluate_cache_gates(bad_ge)
+        self.assertFalse(gate_ge["passed"])
+        self.assertTrue(any("ge_vs_eager_max_abs_delta" in f for f in gate_ge["failures"]))
+
+        bad_free = {"paths": {"fast": {"status": "ok", "final_text_match": False,
+                                       "block_text_id_mismatches": 1, "block_mismatch_rate": 0.5,
+                                       "first_mismatch_chunk": 2}}}
+        gate_free = vc.evaluate_cache_gates(cache, bad_free)
+        self.assertFalse(gate_free["passed"])
+        self.assertTrue(any("final_text_match" in f for f in gate_free["failures"]))
+
+    def test_manifest_refuses_overwrite_and_records_resume_non_destructively(self):
+        import v4_manifest as vman
+
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td) / "run-x"
+            manifest = Path(td) / "train.jsonl"
+            _make_manifest(manifest, n=2)
+            m = build_tiny_interleaved(vm.V4, seed=33)
+            args = SimpleNamespace(
+                manifest=manifest, run_id="run-x", epochs=1, batch_size=2, accum=1,
+                warmup=0, interval=1, stop_after=0, resume=None, check_only=False, seed=42,
+                lr_projector=5e-5, lr_lora=1e-4, lr_control=1e-4,
+            )
+            p1 = vman.write_run_manifest(work, "run-x", vm.V4, args, {"protocol": vm.PROTOCOL}, {}, m, 1, ["prog"])
+            orig_manifest = p1.read_text(encoding="utf-8")
+            orig_cfg = (work / "config.yaml").read_text(encoding="utf-8")
+            # Re-using the same run_id without --resume must fail instead of overwriting!
+            with self.assertRaises(FileExistsError):
+                vman.write_run_manifest(work, "run-x", vm.V4, args, {"protocol": vm.PROTOCOL}, {}, m, 1, ["prog"])
+            # Verified resume writes attempt-001.json without mutating original manifest.json/config.yaml
+            args_res = SimpleNamespace(**vars(args))
+            args_res.resume = work / "checkpoints/step-00000001"
+            p_res = vman.write_run_manifest(work, "run-x", vm.V4, args_res, {"protocol": vm.PROTOCOL}, {}, m, 1, ["prog"])
+            self.assertEqual(p_res.name, "attempt-001.json")
+            self.assertEqual(p1.read_text(encoding="utf-8"), orig_manifest)
+            self.assertEqual((work / "config.yaml").read_text(encoding="utf-8"), orig_cfg)
+
 
 if __name__ == "__main__":
     unittest.main()
