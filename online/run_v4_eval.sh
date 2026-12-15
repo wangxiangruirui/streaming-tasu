@@ -45,13 +45,15 @@ fi
 
 PIDS=()
 SHARD_FILES=()
+CACHE_BASE="/tmp/v4_ascend_cache_$$"
+trap 'rm -rf "$CACHE_BASE"' EXIT
 for ((s=0; s<NPUS; s++)); do
   DEV="npu:$s"
   SHARD_OUT="$OUT_DIR/shards/events.shard${s}.jsonl"
-  SHARD_CACHE="$OUT_DIR/shards/cache_${s}"
+  SHARD_CACHE="$CACHE_BASE/s${s}"
   mkdir -p "$SHARD_CACHE"
   SHARD_FILES+=("$SHARD_OUT")
-  ASCEND_CACHE_PATH="$SHARD_CACHE" TMPDIR="$SHARD_CACHE" \
+  ASCEND_CACHE_PATH="$SHARD_CACHE" \
   python -u "$ONLINE/run_v4_replay.py" \
     --mode "$MODE" \
     --manifest "$MANIFEST" \
