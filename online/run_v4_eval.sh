@@ -33,6 +33,7 @@ OFFICIAL=${8:-auto}
 
 [[ -n "$MODE" && -n "$MANIFEST" && -n "$OUT_DIR" ]] || usage
 mkdir -p "$OUT_DIR/shards"
+OUT_DIR=$(cd "$OUT_DIR" && pwd -P)
 
 EXTRA=()
 if [[ "$SNAPSHOT" != "none" ]]; then
@@ -47,7 +48,10 @@ SHARD_FILES=()
 for ((s=0; s<NPUS; s++)); do
   DEV="npu:$s"
   SHARD_OUT="$OUT_DIR/shards/events.shard${s}.jsonl"
+  SHARD_CACHE="$OUT_DIR/shards/cache_${s}"
+  mkdir -p "$SHARD_CACHE"
   SHARD_FILES+=("$SHARD_OUT")
+  ASCEND_CACHE_PATH="$SHARD_CACHE" TMPDIR="$SHARD_CACHE" \
   python -u "$ONLINE/run_v4_replay.py" \
     --mode "$MODE" \
     --manifest "$MANIFEST" \

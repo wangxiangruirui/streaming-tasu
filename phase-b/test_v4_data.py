@@ -180,6 +180,85 @@ class TestV4Data(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "disagreement"):
             data._check_row(bad, alignment, tok, lambda ref: range(bad["num_samples"]))
 
+    def test_parallel_workers_and_allow_missing_train_manifest(self):
+        examples = list(data._pilot_rows())
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            # Drop the last pilot utterance from the training manifest -> 1 train_no_manifest_entry
+            rows = [dict(key=r["key"], path=str(r["num_samples"]), target=r["target"]) for r in examples[:-1]]
+            manifest = root / "manifest.jsonl"
+            manifest.write_text("\n".join(json.dumps(item) for item in rows), encoding="utf-8")
+
+            # Strict default (allow_missing_train_manifest=0) must fail
+            strict_dir = root / "strict"
+            strict_dir.mkdir()
+            with self.assertRaisesRegex(ValueError, "train_no_manifest_entry"):
+                data.audit(
+                    SimpleNamespace(pilot=True, train_manifest=manifest, seed=42, out=strict_dir,
+                                    workers=1, allow_missing_train_manifest=0),
+                    {"header_rows": {"V4-MFA": 32, "FULL": 20}},
+                    CharacterTokenizer(),
+                    lambda ref: range(int(ref)),
+                )
+
+            # Allowed (allow_missing_train_manifest=1) succeeds identically for workers=1 and workers=4
+            outputs = {}
+            for workers in (1, 4):
+                out_dir = root / f"w{workers}"
+                out_dir.mkdir()
+                rep = {"header_rows": {"V4-MFA": 32, "FULL": 20}}
+                data.audit(
+                    SimpleNamespace(pilot=True, train_manifest=manifest, seed=42, out=out_dir,
+                                    workers=workers, allow_missing_train_manifest=1),
+                    rep,
+                    CharacterTokenizer(),
+                    lambda ref: range(int(ref)),
+                )
+                outputs[workers] = (
+                    (out_dir / "train.jsonl").read_text(encoding="utf-8"),
+                    (out_dir / "issues.jsonl").read_text(encoding="utf-8"),
+                    rep["training_rows"],
+                    rep["key_defects"],
+                )
+            self.assertEqual(outputs[1], outputs[4])
+            self.assertEqual(outputs[1][2], 3)
+            self.assertEqual(outputs[1][3], {"train_no_manifest_entry": 1})
+            issue = json.loads(outputs[1][1].strip())
+            self.assertEqual(issue["key"], examples[-1]["key"])
+            self.assertEqual(issue["reason"], "no_manifest_entry")
+            self.assertTrue(issue["excluded_from_training"])
+
+    def test_proven_trailing_trim_recorded_and_non_tail_rejected(self):
+        tok = CharacterTokenizer()
+        # Diff in (1, 15, 16) with decoded % 16 == 0 accepted and explicitly logged
+        for mfa_n, dec_n, end_ms, expect_clamp in [
+            (24961, 24960, 1500, 0),
+            (24975, 24960, 1500, 0),
+            (24976, 24960, 1561, 1),  # last word ends at 24976 -> clamped 1ms to 1560 (24960)
+        ]:
+            row = fixture("hello world", [("HELLO", 10, 600), ("WORLD", 700, end_ms)], n=mfa_n)
+            alignment = dict(transcript="HELLO WORLD", words=row["words"],
+                             num_samples=mfa_n, sample_rate=16000, channels=1)
+            plan = data._check_row(row, alignment, tok, lambda ref: range(dec_n))
+            self.assertEqual(row["num_samples"], dec_n)
+            self.assertEqual(row["mfa_num_samples"], mfa_n)
+            self.assertEqual(row["audio_transform"]["type"], "proven_trailing_trim")
+            self.assertEqual(row["audio_transform"]["start_shift_samples"], 0)
+            self.assertEqual(row["audio_transform"]["trimmed_tail_samples"], mfa_n - dec_n)
+            self.assertEqual(row["audio_transform"]["last_word_end_clamped_ms"], expect_clamp)
+            self.assertEqual(plan.num_samples, dec_n)
+            if expect_clamp:
+                self.assertEqual(row["words"][-1]["end_ms"], dec_n // 16)
+                self.assertEqual(row["words"][-1]["orig_end_ms"], end_ms)
+
+        # Diff > 16, negative diff, or non-16-aligned decoded length MUST still fail strictly
+        for mfa_n, dec_n in [(24977, 24960), (24960, 24961), (24962, 24961)]:
+            row = fixture("hello", [("HELLO", 10, 600)], n=mfa_n)
+            alignment = dict(transcript="HELLO", words=row["words"],
+                             num_samples=mfa_n, sample_rate=16000, channels=1)
+            with self.assertRaisesRegex(ValueError, "untrusted audio length"):
+                data._check_row(row, alignment, tok, lambda ref: range(dec_n))
+
 
 if __name__ == "__main__":
     unittest.main()

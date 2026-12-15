@@ -46,9 +46,9 @@
 
 ## 4. 全量 MFA 对齐数据状态
 
-全量 7 份 MFA 词级对齐文件尚未传输至昇腾共享存储，源位置在 HPC 集群 `/hpc_stor03/sjtu_home/xiangrui.wang/librispeech-word-timestamps-v1/json/`：
+全量 7 份 MFA 词级对齐文件（561 MB）已通过 `dcsync` 传入昇腾共享存储 `/aistor/sjtu/hpc_stor01/home/wangxiangrui/tasu-reproduction/data/librispeech-word-timestamps-v1/json/`，7 份文件 SHA-256 全部通过 `v4_data.py --inspect` 核验：
 
-| 切分 | 句数 | 词数 | 预期 SHA-256 |
+| 切分 | 句数 | 词数 | 实测 SHA-256（与预期一致） |
 |---|---:|---:|---|
 | `train-clean-100.json` | 28,539 | 990,101 | `53d99d6af899742daeaaa3ff9b2cb8749d8e07e38d525ed4a1852f6c2ae8bb40` |
 | `train-clean-360.json` | 104,014 | 3,595,494 | `66e90db291fc6040f41c040169894727354a472b71aeb37c01fbb5cd1cf2c374` |
@@ -58,7 +58,12 @@
 | `test-clean.json` | 2,620 | 52,576 | `fd1aaed5e0e7d67ba587f0c117fe23e8e59f3ff023f694d3677bee050b357393` |
 | `test-other.json` | 2,939 | 52,343 | `c9cb50c57223a2120f053d9155bc504ac203ea183213aa0c2dd6452e538be32e` |
 
-传入昇腾后，执行 `bash phase-b/run_v4_pipeline.sh audit-full <MFA_DIR> runs/<audit_id> 5000` 即可完成全量 SHA-256 校验、7 切分审计、`pilot32.jsonl` 与分层短跑子集生成。
+全量 7 切分（292,367 句）实测审计发现并按方案第 3.2 节逐项留痕：
+- **清单键对齐**：四个评测集（`dev-clean` 2,703 / `dev-other` 2,864 / `test-clean` 2,620 / `test-other` 2,939）与训练集清单（281,240 句）均实现 0 条缺对齐（`missing_alignment=0`）；仅 `train-other-500` 中存在 1 条 MFA 独有异常句 `5280-204997-0049`（68 字符无空格长串，不在昇腾训练清单内），需显式传 `--allow-missing-train-manifest 1` 放行并在 `issues.jsonl` 标明 `excluded_from_training=true`。
+- **已证明的 Kaldi `.ark` 尾部截断（1/15/16 采样点，≤ 1 ms）**：跨全部 7 切分共有 8,031 句（训练 7,746 + 开发/测试 285）在 `yangyi` Kaldi `.ark` 中比原始 LibriSpeech `.flac` 少 1、15 或 16 个采样点且 `decoded_num_samples % 16 == 0`。对训练与测试归档三类差值抽样比对原始 `.flac` 波形，**前缀 int16 SHA-256 在 shift=0 处 100% 逐比特一致**（起始时间轴零偏移、无重采样）。`v4_data.py` 仅对 `0 < mfa - decoded <= 16` 且 `decoded % 16 == 0` 的样本记录 `audio_transform.type="proven_trailing_trim"`（并在末词恰触及被截 1 ms 尾窗的 229 句上记录 `orig_end_ms` 并收口 1 ms）；任何未证明的长度偏差仍严格拒绝。
+- **全语料序列长度上界**：全部 7 切分 `cross_word_tokens=0`，每块最大词元数 `max_delta_tokens=13`（远小于默认上限 32），`V4-MFA` 单句最大序列上界 `853` 行（远小于默认缓存上限 8,192）。
+
+执行 `bash phase-b/run_v4_pipeline.sh audit-full <MFA_DIR> runs/<audit_id> 10000 --allow-missing-train-manifest 1 --workers 32` 即可一键复现全量 7 切分审计、`pilot32.jsonl` 与分层短跑子集生成。
 
 ## 5. 常用命令
 

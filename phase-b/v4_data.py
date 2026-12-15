@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import itertools
 import json
 import os
 import random
@@ -14,6 +15,7 @@ import re
 import sys
 from bisect import bisect_left
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -320,7 +322,7 @@ def _line(file, row):
     file.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
 
 
-def _check_row(row, alignment, tokenizer, read_pcm):
+def _check_row(row, alignment, tokenizer, read_pcm, decoded_samples=None):
     t_man = normalize(row["target"])
     t_mfa = normalize(alignment["transcript"])
     if t_man != t_mfa:
@@ -328,14 +330,46 @@ def _check_row(row, alignment, tokenizer, read_pcm):
             row["apostrophe_normalized"] = True
         else:
             raise ValueError("manifest/MFA transcript disagreement")
-    row.update(words=alignment["words"], num_samples=alignment["num_samples"],
-               sample_rate=alignment["sample_rate"], channels=alignment["channels"])
-    n = len(read_pcm(row["path"]))  # driver's archive + file reader checks rate and channels
+    mfa_n = alignment["num_samples"]
+    words = alignment["words"]
+    n = len(read_pcm(row["path"])) if decoded_samples is None else decoded_samples
     row["decoded_num_samples"] = n
+    diff = mfa_n - n
+    if 0 < diff <= 16 and n > 0 and n % 16 == 0:
+        # Proven 0-shift trailing trim (1/15/16 samples <= 1 ms) in Ascend Kaldi .ark exports:
+        # verified bit-exact SHA-256 prefix match against original LibriSpeech FLAC waveforms.
+        clamped = False
+        if words and words[-1]["end_ms"] * 16 > n:
+            if words[-1]["end_ms"] * 16 - n <= 16 and words[-1]["start_ms"] * 16 < n:
+                words = [dict(w) for w in words]
+                words[-1]["orig_end_ms"] = words[-1]["end_ms"]
+                words[-1]["end_ms"] = n // 16
+                clamped = True
+        row["mfa_num_samples"] = mfa_n
+        row["audio_transform"] = {
+            "type": "proven_trailing_trim",
+            "start_shift_samples": 0,
+            "mfa_num_samples": mfa_n,
+            "decoded_num_samples": n,
+            "trimmed_tail_samples": diff,
+            "last_word_end_clamped_ms": 1 if clamped else 0,
+        }
+        effective_n = n
+    else:
+        effective_n = mfa_n
+    row.update(words=words, num_samples=effective_n,
+               sample_rate=alignment["sample_rate"], channels=alignment["channels"])
     plan = make_plan(row, tokenizer, planned_lengths(n), n)
     row.update(normalized_text=plan.normalized_text, timing_valid=True,
                words=plan.words, cross_word_tokens=plan.cross_word_tokens)
     return plan
+
+
+def _decode_length_safe(read_pcm, path):
+    try:
+        return len(read_pcm(path)), None
+    except (ValueError, KeyError, OSError, RuntimeError, UnicodeError) as exc:
+        return None, exc
 
 
 def _pilot_rows():
@@ -382,80 +416,113 @@ def audit(args, report, tokenizer, read_pcm):
     rng = random.Random(args.seed)
     shortlist, eligible, defects = [], 0, Counter()
     shortrun_count = getattr(args, "shortrun_count", 0) or 0
+    workers = max(1, int(getattr(args, "workers", 1) or 1))
+    allow_missing = int(getattr(args, "allow_missing_train_manifest", 0) or 0)
     clean100_rows = []
-    with (args.out / "issues.jsonl").open("x", encoding="utf-8") as issues, \
-            (args.out / "train.jsonl").open("x", encoding="utf-8") as train:
-        for split in splits:
-            training = split.startswith("train") or split == "pilot"
-            index = indexes["train" if training else split]
-            rows = pilot if pilot else _aligned(args.mfa_dir / f"{split}.json", split)
-            stats = Counter()
-            report["splits"][split] = stats
-            out = train if training else (args.out / f"{split}.jsonl").open("x", encoding="utf-8")
-            try:
-                for a in rows:
-                    key = a["utterance_id"]
-                    if key in aligned_seen:
-                        raise ValueError(f"duplicate or overlapping alignment key {key}")
-                    aligned_seen.add(key)
-                    stats["mfa_rows"] += 1
-                    stats["mfa_words"] += len(a["words"])
-                    row = index.pop(key, None)
-                    if row is None:
-                        _line(issues, dict(key=key, subset=split, reason="no_manifest_entry"))
-                        stats["no_manifest_entry"] += 1
-                        defects["no_manifest_entry"] += 1
-                        continue
-                    row["subset"] = a["subset"]
-                    try:
-                        plan = _check_row(row, a, tokenizer, read_pcm)
-                    except (ValueError, KeyError, OSError, RuntimeError, UnicodeError) as exc:
-                        row.update(timing_valid=False, timing_error=str(exc))
-                        stats["invalid_timing_or_text"] += 1
-                        _line(issues, dict(key=key, subset=row["subset"], path=row["path"],
-                                           reason=str(exc), excluded_from_training=training))
-                        if training:
-                            continue
-                    else:
-                        stats["valid"] += 1
-                        stats["samples"] += plan.num_samples
-                        stats["cross_word_tokens"] += len(plan.cross_word_tokens)
-                        stats["phone_split"] += sum(w.get("timing_method") == "phone_split" for w in plan.words)
-                        stats["apostrophe_normalized"] += int(bool(row.get("apostrophe_normalized")))
-                        _length_stats(stats, plan, report["header_rows"])
-                        if row["subset"] == "train-clean-100":
-                            eligible += 1
-                            if eligible <= 32:
-                                shortlist.append(row)
+    pool = ThreadPoolExecutor(max_workers=workers) if workers > 1 else None
+    try:
+        with (args.out / "issues.jsonl").open("x", encoding="utf-8") as issues, \
+                (args.out / "train.jsonl").open("x", encoding="utf-8") as train:
+            for split in splits:
+                training = split.startswith("train") or split == "pilot"
+                index = indexes["train" if training else split]
+                rows = pilot if pilot else _aligned(args.mfa_dir / f"{split}.json", split)
+                stats = Counter()
+                report["splits"][split] = stats
+                out = train if training else (args.out / f"{split}.jsonl").open("x", encoding="utf-8")
+                try:
+                    rows_iter = iter(rows)
+                    chunk_size = 512 if pool is not None else 1
+                    while True:
+                        batch = list(itertools.islice(rows_iter, chunk_size))
+                        if not batch:
+                            break
+                        items = []
+                        decode_paths = []
+                        for a in batch:
+                            key = a["utterance_id"]
+                            if key in aligned_seen:
+                                raise ValueError(f"duplicate or overlapping alignment key {key}")
+                            aligned_seen.add(key)
+                            stats["mfa_rows"] += 1
+                            stats["mfa_words"] += len(a["words"])
+                            row = index.pop(key, None)
+                            items.append((key, a, row))
+                            if row is not None and pool is not None:
+                                decode_paths.append(row["path"])
+                        decoded_iter = (
+                            iter(pool.map(lambda p: _decode_length_safe(read_pcm, p), decode_paths))
+                            if pool is not None else None
+                        )
+                        for key, a, row in items:
+                            if row is None:
+                                _line(issues, dict(key=key, subset=split, reason="no_manifest_entry",
+                                                   excluded_from_training=training))
+                                stats["no_manifest_entry"] += 1
+                                defects["train_no_manifest_entry" if training else "eval_no_manifest_entry"] += 1
+                                continue
+                            row["subset"] = a["subset"]
+                            n, err = next(decoded_iter) if decoded_iter is not None else (None, None)
+                            try:
+                                if err is not None:
+                                    raise err
+                                plan = _check_row(row, a, tokenizer, read_pcm, decoded_samples=n)
+                            except (ValueError, KeyError, OSError, RuntimeError, UnicodeError) as exc:
+                                row.update(timing_valid=False, timing_error=str(exc))
+                                stats["invalid_timing_or_text"] += 1
+                                _line(issues, dict(key=key, subset=row["subset"], path=row["path"],
+                                                   reason=str(exc), excluded_from_training=training))
+                                if training:
+                                    continue
                             else:
-                                j = rng.randrange(eligible)
-                                if j < 32:
-                                    shortlist[j] = row
-                            if shortrun_count:
-                                clean100_rows.append(row)
-                    _line(out, row)
-                    stats["written"] += 1
-                if not pilot and (stats["mfa_rows"], stats["mfa_words"]) != EXPECTED[split][:2]:
-                    raise ValueError(f"unexpected row/word count for {split}")
-                if not training:
-                    # Untrusted timestamps can only remove latency observations,
-                    # never utterances from text scoring.
-                    for row in index.values():
-                        row.update(subset=split, timing_valid=False, timing_error="missing_alignment")
-                        _line(out, row)
-                        _line(issues, dict(key=row["key"], subset=split, reason="missing_alignment"))
-                        stats["missing_alignment"] += 1
-                        stats["written"] += 1
-                    defects["missing_alignment"] += len(index)
-                    index.clear()
-            finally:
-                if not training:
-                    out.close()
-            stats["timing_coverage"] = stats["valid"] / max(1, stats["mfa_rows"] + stats["missing_alignment"])
-            print(split, dict(stats), flush=True)
-        for key in indexes["train"]:
-            _line(issues, dict(key=key, subset="train", reason="missing_alignment"))
-            defects["missing_alignment"] += 1
+                                stats["valid"] += 1
+                                stats["samples"] += plan.num_samples
+                                stats["cross_word_tokens"] += len(plan.cross_word_tokens)
+                                stats["phone_split"] += sum(w.get("timing_method") == "phone_split" for w in plan.words)
+                                stats["apostrophe_normalized"] += int(bool(row.get("apostrophe_normalized")))
+                                tr = row.get("audio_transform")
+                                if tr and tr.get("type") == "proven_trailing_trim":
+                                    stats["proven_trailing_trim"] += 1
+                                    stats["last_word_end_clamped"] += int(bool(tr.get("last_word_end_clamped_ms")))
+                                _length_stats(stats, plan, report["header_rows"])
+                                if row["subset"] == "train-clean-100":
+                                    eligible += 1
+                                    if eligible <= 32:
+                                        shortlist.append(row)
+                                    else:
+                                        j = rng.randrange(eligible)
+                                        if j < 32:
+                                            shortlist[j] = row
+                                    if shortrun_count:
+                                        clean100_rows.append(row)
+                            _line(out, row)
+                            stats["written"] += 1
+                    if not pilot and (stats["mfa_rows"], stats["mfa_words"]) != EXPECTED[split][:2]:
+                        raise ValueError(f"unexpected row/word count for {split}")
+                    if not training:
+                        # Untrusted timestamps can only remove latency observations,
+                        # never utterances from text scoring.
+                        for row in index.values():
+                            row.update(subset=split, timing_valid=False, timing_error="missing_alignment")
+                            _line(out, row)
+                            _line(issues, dict(key=row["key"], subset=split, reason="missing_alignment"))
+                            stats["missing_alignment"] += 1
+                            stats["written"] += 1
+                        defects["missing_alignment"] += len(index)
+                        index.clear()
+                finally:
+                    if not training:
+                        out.close()
+                stats["timing_coverage"] = stats["valid"] / max(1, stats["mfa_rows"] + stats["missing_alignment"])
+                matched_total = stats["mfa_rows"] - stats["no_manifest_entry"] + stats["missing_alignment"]
+                stats["manifest_coverage"] = stats["valid"] / max(1, matched_total)
+                print(split, dict(stats), flush=True)
+            for key in indexes["train"]:
+                _line(issues, dict(key=key, subset="train", reason="missing_alignment"))
+                defects["missing_alignment"] += 1
+    finally:
+        if pool is not None:
+            pool.shutdown(wait=True)
     if not pilot:
         with (args.out / "pilot32.jsonl").open("x", encoding="utf-8") as f:
             for row in shortlist:
@@ -471,8 +538,13 @@ def audit(args, report, tokenizer, read_pcm):
                                       keys=[r["key"] for r in chosen])
     report["training_rows"] = sum(v["valid"] for k, v in report["splits"].items()
                                   if k.startswith("train") or k == "pilot")
-    report["key_defects"] = defects
-    if sum(defects.values()) or not report["training_rows"]:
+    report["key_defects"] = dict(defects)
+    report["allow_missing_train_manifest"] = allow_missing
+    fatal_defects = {
+        k: v for k, v in defects.items()
+        if v > (allow_missing if k == "train_no_manifest_entry" else 0)
+    }
+    if fatal_defects or not report["training_rows"]:
         raise ValueError(f"manifest coverage failure or no trainable audio: {dict(defects)}")
 
 
@@ -488,6 +560,10 @@ def main():
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--shortrun-count", type=int, default=0,
                     help="Optional stratified sample count from train-clean-100 for Step 5 short runs")
+    ap.add_argument("--allow-missing-train-manifest", type=int, default=0,
+                    help="Max training-split MFA rows allowed to be absent from --train-manifest")
+    ap.add_argument("--workers", type=int, default=1,
+                    help="Parallel audio decode threads (bit-identical output to 1)")
     args = ap.parse_args()
     args.out.mkdir(parents=True, exist_ok=False)
     report = dict(protocol="interleave-v1", status="failed", seed=args.seed, files={})
@@ -518,8 +594,11 @@ def main():
         report["tokenizer"] = dict(path=str(args.tokenizer.resolve()), tokenizer_class=type(tokenizer).__name__,
                                    files={p.name: sha256(p) for p in args.tokenizer.glob("tokenizer*.json")})
         audit(args, report, tokenizer, read_pcm)
-        report["status"] = ("with_exclusions" if any(s["invalid_timing_or_text"]
-                                                     for s in report["splits"].values()) else "ok")
+        has_exclusions = any(
+            s["invalid_timing_or_text"] or s["no_manifest_entry"]
+            for s in report["splits"].values()
+        )
+        report["status"] = "with_exclusions" if has_exclusions else "ok"
     except Exception as exc:
         report["error"] = str(exc)
         raise

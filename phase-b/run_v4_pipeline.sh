@@ -46,7 +46,9 @@ case "$MODE" in
     MFA_DIR=${1:?Missing MFA_DIR}
     OUT=${2:?Missing OUT_DIR}
     SHORTRUN=${3:-0}
-    python -u "$PHASE_B/v4_data.py" --mfa-dir "$MFA_DIR" --out "$OUT" --shortrun-count "$SHORTRUN"
+    shift 2
+    if [[ $# -gt 0 ]]; then shift; fi
+    python -u "$PHASE_B/v4_data.py" --mfa-dir "$MFA_DIR" --out "$OUT" --shortrun-count "$SHORTRUN" "$@"
     ;;
 
   check)
