@@ -287,22 +287,25 @@ def write_run_manifest(work: Path, run_id: str, experiment: str, args, identity:
         "artifacts_dir": str(work.resolve()),
     }
     manifest_path = work / "manifest.json"
-    if manifest_path.exists():
-        if not getattr(args, "resume", None) and not getattr(args, "check_only", False):
-            raise FileExistsError(
-                f"Refusing to overwrite existing {manifest_path}; use a new --run-id or pass --resume"
-            )
-        if getattr(args, "resume", None):
-            return write_resume_attempt(work, manifest, argv)
+    if getattr(args, "resume", None):
+        if not manifest_path.is_file() or not (work / "config.yaml").is_file():
+            raise FileNotFoundError("Cannot resume without the original manifest.json and config.yaml")
+        return write_resume_attempt(work, manifest, argv)
 
-    manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    # A check-only invocation must never replace a training run or a previous check.
+    if manifest_path.exists() or (work / "config.yaml").exists() or (work / "checks/real_check.json").exists():
+        raise FileExistsError(f"Existing run {work}; choose a new --run-id or resume training")
+    with manifest_path.open("x", encoding="utf-8") as f:
+        json.dump(manifest, f, indent=2, ensure_ascii=False, allow_nan=False)
+        f.write("\n")
 
     try:
         import yaml
         cfg_text = yaml.safe_dump(recipe, sort_keys=False, allow_unicode=True)
     except ImportError:
         cfg_text = json.dumps(recipe, indent=2, ensure_ascii=False) + "\n"
-    (work / "config.yaml").write_text(cfg_text, encoding="utf-8")
+    with (work / "config.yaml").open("x", encoding="utf-8") as f:
+        f.write(cfg_text)
 
     with (work / "commands.txt").open("a", encoding="utf-8") as f:
         f.write(f"[{manifest['environment']['timestamp_utc']}] {shlex.join(argv)}\n")
@@ -318,7 +321,9 @@ def write_resume_attempt(work: Path, record: dict, argv: list[str]) -> Path:
     while (resume_dir / f"attempt-{next_idx:03d}.json").exists():
         next_idx += 1
     attempt_path = resume_dir / f"attempt-{next_idx:03d}.json"
-    attempt_path.write_text(json.dumps(record, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    with attempt_path.open("x", encoding="utf-8") as f:
+        json.dump(record, f, indent=2, ensure_ascii=False, allow_nan=False)
+        f.write("\n")
     with (Path(work) / "commands.txt").open("a", encoding="utf-8") as f:
         f.write(f"[{record['environment']['timestamp_utc']}] RESUME {shlex.join(argv)}\n")
     return attempt_path

@@ -324,6 +324,30 @@ def _line(file, row):
     file.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
 
 
+def _verified_prefix(wave, n, proof):
+    """Compare read_pcm's lossless normalized samples to a trusted FLAC prefix digest."""
+    import numpy as np
+
+    digest = proof.get("prefix_sha256")
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", digest):
+        raise ValueError("missing or malformed prefix_sha256")
+    pcm = np.asarray(wave)
+    if pcm.shape != (n,):
+        raise ValueError("audio shape changed during trim verification")
+    if pcm.dtype != np.int16:
+        if not np.issubdtype(pcm.dtype, np.floating):
+            raise ValueError("expected int16 or normalized PCM")
+        scaled = pcm * 32768.0
+        if not (np.isfinite(scaled).all() and scaled.min() >= -32768 and scaled.max() <= 32767
+                and np.array_equal(scaled, np.rint(scaled))):
+            raise ValueError("invalid normalized int16 PCM")
+        pcm = scaled
+    actual = hashlib.sha256(pcm.astype("<i2", copy=False).tobytes()).hexdigest()
+    if actual != digest.lower():
+        raise ValueError("trim prefix_sha256 mismatch")
+    return actual
+
+
 def _check_row(row, alignment, tokenizer, read_pcm, decoded_samples=None, trim_proofs=None):
     t_man = normalize(row["target"])
     t_mfa = normalize(alignment["transcript"])
@@ -334,7 +358,8 @@ def _check_row(row, alignment, tokenizer, read_pcm, decoded_samples=None, trim_p
             raise ValueError("manifest/MFA transcript disagreement")
     mfa_n = alignment["num_samples"]
     words = alignment["words"]
-    n = len(read_pcm(row["path"])) if decoded_samples is None else decoded_samples
+    wave = read_pcm(row["path"]) if decoded_samples is None else None
+    n = len(wave) if decoded_samples is None else decoded_samples
     row["decoded_num_samples"] = n
     diff = mfa_n - n
     proof = None if trim_proofs is None else trim_proofs.get(row["key"])
@@ -346,13 +371,14 @@ def _check_row(row, alignment, tokenizer, read_pcm, decoded_samples=None, trim_p
                 proof is not None
                 and proof.get("mfa_num_samples") == mfa_n
                 and proof.get("decoded_num_samples") == n
-                and proof.get("start_shift_samples", 0) == 0
+                and proof.get("start_shift_samples") == 0
             )
         )
     )
     if proof_ok:
-        # Proven 0-shift trailing trim restricted strictly to observed diffs {1, 15, 16} (<= 1 ms)
-        # in Ascend Kaldi .ark exports; optional per-utterance proof manifest further pins prefix hashes.
+        # Parallel audits normally only return lengths. Re-read only the shortfall rows.
+        if proof is not None:
+            digest = _verified_prefix(wave if wave is not None else read_pcm(row["path"]), n, proof)
         clamped = False
         if words and words[-1]["end_ms"] * 16 > n:
             if words[-1]["end_ms"] * 16 - n <= 16 and words[-1]["start_ms"] * 16 < n:
@@ -369,8 +395,9 @@ def _check_row(row, alignment, tokenizer, read_pcm, decoded_samples=None, trim_p
             "trimmed_tail_samples": diff,
             "last_word_end_clamped_ms": 1 if clamped else 0,
         }
-        if proof is not None and proof.get("prefix_sha256"):
-            transform["prefix_sha256"] = proof["prefix_sha256"]
+        transform["verification"] = "observed_length_rule" if proof is None else "pcm_prefix_sha256"
+        if proof is not None:
+            transform["prefix_sha256"] = digest
         row["audio_transform"] = transform
         effective_n = n
     else:
@@ -443,6 +470,8 @@ def audit(args, report, tokenizer, read_pcm):
         for line in Path(trim_proof_path).read_text(encoding="utf-8").splitlines():
             if line.strip():
                 item = json.loads(line)
+                if item["key"] in trim_proofs:
+                    raise ValueError(f"duplicate trim proof for {item['key']}")
                 trim_proofs[item["key"]] = item
         report["trim_proof_manifest"] = {"path": str(Path(trim_proof_path).resolve()),
                                          "sha256": sha256(Path(trim_proof_path)),
@@ -513,6 +542,7 @@ def audit(args, report, tokenizer, read_pcm):
                                 tr = row.get("audio_transform")
                                 if tr and tr.get("type") == "proven_trailing_trim":
                                     stats["proven_trailing_trim"] += 1
+                                    stats[tr["verification"]] += 1
                                     stats["last_word_end_clamped"] += int(bool(tr.get("last_word_end_clamped_ms")))
                                 _length_stats(stats, plan, report["header_rows"])
                                 if row["subset"] == "train-clean-100":

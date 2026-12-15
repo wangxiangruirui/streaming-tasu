@@ -80,6 +80,15 @@ class TestMetrics(unittest.TestCase):
         self.assertEqual(s["alignment_failures"], {"audio_mismatch": 1})
         self.assertEqual(s["word_ms"]["visible_ms"]["n"], 0)
 
+    def test_shorter_trace_than_audited_pcm_is_a_decode_failure(self):
+        row, events = example(parts=("we", "", " know"))
+        row.update(timing_valid=True, num_samples=40000)
+        u, w = ev.score_one(row, events)
+        self.assertIn("audio_mismatch", u["errors"])
+        s = ev.summarize([u], w)
+        self.assertEqual(s["decode_failures"], 1)
+        self.assertEqual(s["wer"]["reference_words"], 2)
+
     def test_status_and_cumulative_contract(self):
         row, events = example(parts=("we", "", ""))
         events[-1].update(status="error", error="missing_eos", raw_eos_hit=False)
@@ -296,6 +305,11 @@ class TestMetrics(unittest.TestCase):
             self.assertEqual(pw["utterances"], 2)
             self.assertEqual(pw["valid_draws"], 1000)
             self.assertAlmostEqual(pw["delta"], 25.0)
+            rows = list(ev.read_rows(u1_path))
+            with self.assertRaisesRegex(ValueError, "Duplicate paired"):
+                ev.paired_wer(iter(rows + [rows[-1]]), u2_path, 10, 42)
+            with self.assertRaisesRegex(ValueError, "nonempty"):
+                ev.paired_wer(iter(()), u2_path, 10, 42)
             self.assertIsNotNone(pw["ci95"])
 
 

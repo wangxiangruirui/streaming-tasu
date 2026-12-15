@@ -265,11 +265,30 @@ class TestV4Data(unittest.TestCase):
                          num_samples=24961, sample_rate=16000, channels=1)
         with self.assertRaisesRegex(ValueError, "untrusted audio length"):
             data._check_row(dict(row), alignment, tok, lambda ref: range(24960), trim_proofs={})
-        proofs = {"11-22-0001": {"mfa_num_samples": 24961, "decoded_num_samples": 24960,
-                                 "start_shift_samples": 0, "prefix_sha256": "deadbeef"}}
-        r_ok = dict(row)
-        data._check_row(r_ok, alignment, tok, lambda ref: range(24960), trim_proofs=proofs)
-        self.assertEqual(r_ok["audio_transform"]["prefix_sha256"], "deadbeef")
+        import hashlib
+        import numpy as np
+
+        pcm = np.arange(-12480, 12480, dtype="<i2")
+        pcm[:2] = [-32768, 32767]
+        wave = pcm.astype(np.float32) / 32768
+        digest = hashlib.sha256(pcm.tobytes()).hexdigest()
+        proof = dict(mfa_num_samples=24961, decoded_num_samples=24960,
+                     start_shift_samples=0, prefix_sha256=digest)
+        for n in (None, 24960):
+            def verify(record, samples=wave):
+                checked = dict(row)
+                data._check_row(checked, alignment, tok, lambda ref: samples, decoded_samples=n,
+                                trim_proofs={row["key"]: record})
+                return checked["audio_transform"]
+            self.assertEqual(verify(proof)["prefix_sha256"], digest)
+            self.assertEqual(verify(proof, pcm)["verification"], "pcm_prefix_sha256")
+            for invalid in ("deadbeef", "0" * 64, None):
+                with self.assertRaisesRegex(ValueError, "prefix_sha256"):
+                    verify(dict(proof, prefix_sha256=invalid))
+            with self.assertRaisesRegex(ValueError, "mismatch"):
+                verify(proof, wave[::-1])
+            with self.assertRaisesRegex(ValueError, "untrusted audio length"):
+                verify(dict(proof, start_shift_samples=1))
 
 
 if __name__ == "__main__":

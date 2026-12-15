@@ -123,6 +123,64 @@ class TestV4Replay(unittest.TestCase):
         self.assertEqual(ev_fb["requested_backend"], "fused-eager")
         self.assertEqual(ev_fb["actual_backend"], "native")
 
+    def test_repeat_guard_keeps_partial_text_and_marks_failure(self):
+        from unittest.mock import patch
+        from types import SimpleNamespace
+
+        model = build_tiny_interleaved(vm.FULL, seed=31).eval()
+        model.tokenizer.decode = lambda ids, **kwargs: " ".join(str(i) for i in ids)
+        adapter = SimpleNamespace(compress=lambda w: (torch.ones(2, 8), 5))
+        def run(**kwargs):
+            return rep.decode_whole_sentence(model, vm.OFF, np.zeros(8000), "demo", "run",
+                                             offline_adapter=adapter, max_tokens=20, **kwargs)
+
+        scores = torch.zeros(256)
+        scores[101] = 2
+        with patch.object(rep.CachedDecoder, "append", return_value=scores):
+            base = run()
+            self.assertEqual(base["error"], "missing_eos_token_limit")
+            self.assertEqual(len(base["text_ids"]), 20)
+            guarded = run(repeat_guard=True)
+            self.assertNotEqual(base["config_sha256"], guarded["config_sha256"])
+        fast = SimpleNamespace(compiled_step_fn=None, max_cache_len=128,
+                               prefill=lambda *args, **kw: scores, _run_step=lambda *args: scores[None])
+        fused = run(fast_engine=fast, repeat_guard=True)
+
+        def beam(**kwargs):
+            stop = kwargs["stopping_criteria"]
+            seq = torch.full((2, 12), 101)
+            seq[1, -1] = 102
+            self.assertFalse(stop(seq, None).any())
+            seq[1, -1] = 101
+            self.assertTrue(stop(seq, None).all())
+            return torch.tensor([[101] * 12 + [model.eos_id]])
+        with patch.object(model.llm, "generate", side_effect=beam):
+            beamed = run(num_beams=2, repeat_guard=True)
+        for result in (guarded, fused, beamed):
+            self.assertEqual(result["error"], "repeated_token_loop")
+            self.assertFalse(result["raw_eos_hit"])
+            self.assertEqual(result["text_ids"], [101] * 12)
+            self.assertEqual(len(result["text"].split()), 12)
+        self.assertEqual(rep.repeated_suffix_period([448, 279, 70915] * 4), 3)
+        self.assertEqual(rep.repeated_suffix_period([101] * 3), 0)
+        scores[101] = float("nan")
+        self.assertEqual(run(fast_engine=fast)["error"], "nonfinite_logits")
+
+    def test_synchronous_sink_time_precedes_logging(self):
+        from unittest.mock import patch
+        tick = [0.]
+        def publish(kind, delta, text):
+            tick[0] += 80.
+        events = []
+        with patch.object(rep, "_clock", return_value=lambda: tick[0]):
+            rep.stream_v4_utterance(
+                ToyModel(), Acoustic(), np.zeros(24000), "demo", "unit-run",
+                publish=publish, on_event=lambda event: events.append(dict(event)),
+                decoder=Script(101, 105, 105, 102, 105, 106))
+        self.assertEqual([e["consumer_ms"] for e in events], [80.] * 4)
+        self.assertEqual(events[0]["visible_ms"], 80.)
+        self.assertEqual(events[-1]["final_ms"], 320.)
+
     def test_stream_v4_utterance_publishes_chunks_live_before_eof_and_writes_async(self):
         import json
         import tempfile

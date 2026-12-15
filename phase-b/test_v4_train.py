@@ -210,6 +210,48 @@ class TestV4Train(unittest.TestCase):
         self.assertFalse(gate_free["passed"])
         self.assertTrue(any("final_text_match" in f for f in gate_free["failures"]))
 
+    def test_nonfinite_and_empty_checks_fail_closed(self):
+        import v4_checks as vc
+        stats = dict(compared=1, max_abs_delta=0.0, mean_abs_delta=0.0,
+                     masked_top1_disagreement_rate=0.0, eos_decision_disagreements=0)
+        for value in (float("nan"), float("inf"), float("-inf")):
+            for key in ("max_abs_delta", "mean_abs_delta", "masked_top1_disagreement_rate",
+                        "ge_vs_eager_max_abs_delta"):
+                report = {"fast": dict(stats, **{key: value})}
+                self.assertFalse(vc.evaluate_cache_gates(report)["passed"])
+            self.assertFalse(vc.evaluate_cache_gates({"fast": stats}, thresholds={"tie_margin": value})["passed"])
+            free = {"paths": {"fast": dict(final_text_match=True, block_text_id_mismatches=0,
+                                            block_mismatch_rate=value)}}
+            self.assertFalse(vc.evaluate_cache_gates({"fast": stats}, free)["passed"])
+        self.assertFalse(vc.evaluate_cache_gates({})["passed"])
+        self.assertFalse(vc.evaluate_cache_gates({"native": dict(stats, compared=0)})["passed"])
+
+    def test_precheck_failure_blocks_training(self):
+        from unittest.mock import patch
+        import run_v4_train as cli
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            manifest = root / "train.jsonl"
+            _make_manifest(manifest, n=2)
+            (root / "run" / "checks").mkdir(parents=True)
+            args = ["--manifest", str(manifest), "--run-root", td, "--run-id", "run",
+                    "--device", "cpu", "--pre-check", "--max-logit-delta", "0.25"]
+            report = {"id": "unit", "cache": {}, "gate": {"passed": False, "failures": ["drift"]}}
+            with patch.object(cli, "compute_identity", return_value=({}, {})), \
+                    patch.object(cli, "StreamingFeatureExtractor"), patch.object(cli, "load_acoustic"), \
+                    patch.object(cli, "build_model", return_value=build_tiny_interleaved(vm.V4)), \
+                    patch.object(cli, "write_run_manifest"), patch.object(cli, "train") as train, \
+                    patch.object(cli, "check_real", return_value=report) as check:
+                self.assertEqual(cli.main(args), 1)
+                train.assert_not_called()
+                self.assertEqual(check.call_args.kwargs["thresholds"]["max_native_logit_delta"], 0.25)
+            saved = json.loads((root / "run/checks/pre_check.json").read_text())
+            self.assertFalse(saved["gate"]["passed"])
+            for invalid in (["--check-count", "0"], ["--check-only", "--resume", td]):
+                with self.assertRaises(SystemExit):
+                    cli.parse_args(args + invalid)
+
     def test_manifest_refuses_overwrite_and_records_resume_non_destructively(self):
         import v4_manifest as vman
 
@@ -229,6 +271,11 @@ class TestV4Train(unittest.TestCase):
             # Re-using the same run_id without --resume must fail instead of overwriting!
             with self.assertRaises(FileExistsError):
                 vman.write_run_manifest(work, "run-x", vm.V4, args, {"protocol": vm.PROTOCOL}, {}, m, 1, ["prog"])
+            check = SimpleNamespace(**dict(vars(args), check_only=True))
+            with self.assertRaises(FileExistsError):
+                vman.write_run_manifest(work, "run-x", vm.V4, check, {}, {}, m, 1, ["check"])
+            self.assertEqual(p1.read_text(encoding="utf-8"), orig_manifest)
+            self.assertEqual((work / "config.yaml").read_text(encoding="utf-8"), orig_cfg)
             # Verified resume writes attempt-001.json without mutating original manifest.json/config.yaml
             args_res = SimpleNamespace(**vars(args))
             args_res.resume = work / "checkpoints/step-00000001"

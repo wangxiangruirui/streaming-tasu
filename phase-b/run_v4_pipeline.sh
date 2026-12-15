@@ -21,7 +21,7 @@ Usage:
   bash phase-b/run_v4_pipeline.sh check <RUN_ID> <MANIFEST> [--check-fast]
   bash phase-b/run_v4_pipeline.sh smoke <RUN_ID> <MANIFEST> [V4-MFA|FULL]
   bash phase-b/run_v4_pipeline.sh overfit32 <RUN_ID> <PILOT32_MANIFEST> [EPOCHS=30]
-  bash phase-b/run_v4_pipeline.sh train <RUN_ID> <MANIFEST> <V4-MFA|FULL> <NPUS> [BATCH] [ACCUM] [EPOCHS] [WARMUP] [INTERVAL]
+  bash phase-b/run_v4_pipeline.sh train <RUN_ID> <MANIFEST> <V4-MFA|FULL> <NPUS> [BATCH] [ACCUM] [EPOCHS] [WARMUP] [INTERVAL] [--pre-check]
 EOF
   exit 2
 }
@@ -98,16 +98,21 @@ case "$MODE" in
     EPOCHS=${7:-2}
     WARMUP=${8:-200}
     INTERVAL=${9:-750}
+    EXTRA=()
+    if (( $# > 9 )); then
+      [[ $# == 10 && ${10} == --pre-check && "$EXP" == V4-MFA ]] || usage
+      EXTRA+=(--pre-check)
+    fi
     if [[ "$NPUS" == "1" ]]; then
       python -u "$PHASE_B/run_v4_train.py" \
         --experiment "$EXP" --run-id "$RUN_ID" --manifest "$MANIFEST" \
         --epochs "$EPOCHS" --batch-size "$BATCH" --accum "$ACCUM" \
-        --warmup "$WARMUP" --interval "$INTERVAL"
+        --warmup "$WARMUP" --interval "$INTERVAL" "${EXTRA[@]}"
     else
       torchrun --standalone --nproc_per_node="$NPUS" "$PHASE_B/run_v4_train.py" \
         --experiment "$EXP" --run-id "$RUN_ID" --manifest "$MANIFEST" \
         --epochs "$EPOCHS" --batch-size "$BATCH" --accum "$ACCUM" \
-        --warmup "$WARMUP" --interval "$INTERVAL"
+        --warmup "$WARMUP" --interval "$INTERVAL" "${EXTRA[@]}"
     fi
     ;;
 

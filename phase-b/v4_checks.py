@@ -8,6 +8,7 @@ isolation, with explicit hard pass/fail gates.
 from __future__ import annotations
 
 from pathlib import Path
+import math
 import random
 import sys
 import torch
@@ -125,6 +126,8 @@ def compare_logits(model, x, *, fast_engine=None, fast_eager_engine=None, tie_ma
                 expected = full[p - 1].float()
                 diff = (expected - y).abs()
                 pos_max = float(diff.max().item())
+                if not math.isfinite(pos_max):
+                    raise ValueError(f"{name}: non-finite logits at position {p}")
                 deltas.append(pos_max)
                 mean_deltas.append(float(diff.mean().item()))
 
@@ -266,6 +269,13 @@ def evaluate_cache_gates(cache_report: dict, free_run_report: dict | None = None
     """Enforce pre-registered tolerances; never silently accept out-of-tolerance drift."""
     limits = dict(DEFAULT_CACHE_THRESHOLDS, **(thresholds or {}))
     failures = []
+    if not cache_report:
+        failures.append("no cache paths compared")
+    for key, value in limits.items():
+        if value is None and key == "max_free_run_block_mismatches":
+            continue
+        if not math.isfinite(value) or value < 0 or (key.endswith("_rate") and value > 1):
+            failures.append(f"invalid threshold {key}={value}")
     logit_caps = {
         "recompute": limits["max_recompute_logit_delta"],
         "native": limits["max_native_logit_delta"],
@@ -273,6 +283,11 @@ def evaluate_cache_gates(cache_report: dict, free_run_report: dict | None = None
         "fast": limits["max_fast_logit_delta"],
     }
     for name, stats in cache_report.items():
+        if stats.get("compared", 0) <= 0:
+            failures.append(f"{name}: no positions compared")
+        for key, value in stats.items():
+            if isinstance(value, float) and not math.isfinite(value):
+                failures.append(f"{name}: non-finite {key}")
         cap = logit_caps.get(name)
         if cap is not None and stats["max_abs_delta"] > cap:
             failures.append(f"{name}: max_abs_delta {stats['max_abs_delta']:.4f} > {cap}")
@@ -310,7 +325,14 @@ def evaluate_cache_gates(cache_report: dict, free_run_report: dict | None = None
         req_text = bool(limits.get("require_free_run_final_text_match", True))
         max_rate = limits.get("max_free_run_block_mismatch_rate", 0.20)
         max_abs = limits.get("max_free_run_block_mismatches")
+        if not free_run_report["paths"]:
+            failures.append("no free-run paths compared")
         for name, info in free_run_report["paths"].items():
+            metrics = ("block_mismatch_rate", "block_text_id_mismatches")
+            invalid = [k for k in metrics if not math.isfinite(info.get(k, math.nan))]
+            if invalid:
+                failures.append(f"free_run[{name}]: missing or non-finite {invalid}")
+                continue
             if info.get("status", "ok") != "ok":
                 failures.append(f"free_run[{name}]: status={info.get('status')}")
             if req_text and not info.get("final_text_match", False):
@@ -318,12 +340,12 @@ def evaluate_cache_gates(cache_report: dict, free_run_report: dict | None = None
             if max_abs is not None and info["block_text_id_mismatches"] > max_abs:
                 failures.append(
                     f"free_run[{name}]: block_text_id_mismatches {info['block_text_id_mismatches']} > {max_abs} "
-                    f"(first_chunk={info['first_mismatch_chunk']})"
+                    f"(first_chunk={info.get('first_mismatch_chunk')})"
                 )
             elif info.get("block_mismatch_rate", 0.0) > max_rate:
                 failures.append(
                     f"free_run[{name}]: block_mismatch_rate {info['block_mismatch_rate']:.4f} > {max_rate} "
-                    f"(first_chunk={info['first_mismatch_chunk']})"
+                    f"(first_chunk={info.get('first_mismatch_chunk')})"
                 )
     return {"passed": not failures, "thresholds": limits, "failures": failures}
 
@@ -386,6 +408,8 @@ def check_real(row, raw, frontend, encoder, fast_engine=None, *,
                 raise ValueError(f"{uid} {tag} plan mismatch {spec(a)} {spec(b)}")
             prob_delta.append(float((a.probs - b.probs).abs().max()))
             proj_delta.append(float((raw.project(a.compressed_probs) - raw.project(b.compressed_probs)).abs().max()))
+        if not all(map(math.isfinite, prob_delta + proj_delta)):
+            raise ValueError(f"{uid} {tag}: non-finite acoustic or projected difference")
         report["packets"][tag] = {"probs": max(prob_delta), "projected": max(proj_delta)}
     if len(wave) > FIRST_PACKET:
         altered = wave.copy()

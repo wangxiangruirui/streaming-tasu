@@ -74,7 +74,15 @@
 
 执行 `bash phase-b/run_v4_pipeline.sh audit-full <MFA_DIR> runs/<audit_id> 10000 --allow-missing-train-manifest 1 --workers 32` 即可一键复现全量 7 切分审计、`pilot32.jsonl` 与分层短跑子集生成。
 
-## 5. 常用命令
+## 5. 训练与评测校验
+
+- 每次 `check` 使用新的运行编号。检查已有权重用 `--check-snapshot`，同时传 `--check-fast-ge` 才会验证编译后的单词元路径。检查拒绝零样本、非有限偏差和超限结果。已有实验的 `manifest.json` 与 `config.yaml` 受保护。
+- V4-MFA 的 `train` 命令可以在全部位置参数之后追加 `--pre-check`。主进程用首条训练样本检查初始权重的无缓存和原生缓存分数，再把结果广播到所有训练进程。失败时不会更新参数。图模式验收仍需单独执行。
+- `audit-full` 加 `--trim-proof-manifest proofs.jsonl` 后，对每条有尾部截断的音频核对唯一 `key`、`mfa_num_samples`、`decoded_num_samples`、显式零偏移 `start_shift_samples` 和 `prefix_sha256`。摘要取原始 FLAC 解码后前 `decoded_num_samples` 个采样点的小端单声道 int16 字节，不含文件头。程序重算当前音频摘要并比较。缺证或不匹配的训练条目排除，评测条目保留 WER 并排除时间统计。未提供证明清单时沿用旧长度规则，用 `verification=observed_length_rule` 标记，不能视作逐句哈希验证。
+- FULL/OFF 回放可以显式追加 `--repeat-guard`。检测周期 1 到 8 个词元、至少 4 次循环且覆盖至少 12 个词元的重复后缀。贪心路径立即停止，束搜索仅在全部活跃束均循环时提前停止。循环输出保留原文并以 `repeated_token_loop` 计入失败和 WER。默认关闭，保护组请使用独立输出目录。V4-MFA 不启用此选项。
+- `stream_v4_utterance` 可传同步 `publish(kind, delta_text, text)`。返回时记录可见时间，之后才调用日志回调 `on_event`。未传同步回调时，时间只代表应用内接收。异步渲染须由调用方自行确认完成时刻。
+
+## 6. 常用命令
 
 ```bash
 # 1. 全量 CPU 单元测试（含 v4 新测试与 v3.1 既有回归测试）

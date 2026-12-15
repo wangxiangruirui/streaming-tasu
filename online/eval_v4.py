@@ -377,6 +377,10 @@ def score_one(row, events, mode="V4-MFA", valid=valid_char, tokenizer=None):
         words.append(w)
     errors = [d.get("error") or d.get("stop") or "decode_error"
               for d in (events or [final]) if d.get("status", "ok") != "ok"]
+    if events and row.get("timing_valid") is True and samples != row.get("num_samples"):
+        # The trace can be internally consistent even if its input was truncated.
+        # Keep the full reference denominator and explicitly flag the decode.
+        errors.append("audio_mismatch")
     if CONTROL.search(final["text"]):
         errors.append("unexpected_control_token")
     stats = {"id": uid, "text": final["text"], "hypothesis": hypothesis,
@@ -479,12 +483,17 @@ def paired_wer(utterances, path, repeats, seed):
     if repeats < 1:
         raise ValueError("Expected positive bootstrap repeats")
     utterances = list(utterances)
+    current_ids = {u["id"] for u in utterances}
+    if len(current_ids) != len(utterances):
+        raise ValueError("Duplicate paired utterance ID in current run")
+    if not utterances:
+        raise ValueError("Paired comparison requires nonempty utterances")
     other = {}
     for item in read_rows(path):
         if item["id"] in other:
             raise ValueError(f"{path}: duplicate paired utterance {item['id']}")
         other[item["id"]] = item
-    if set(other) != {u["id"] for u in utterances}:
+    if set(other) != current_ids:
         raise ValueError("Paired comparison requires identical utterance coverage")
     pairs = []
     for u in utterances:

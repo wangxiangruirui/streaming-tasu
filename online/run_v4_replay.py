@@ -211,6 +211,7 @@ def stream_v4_utterance(
     run_id: str,
     *,
     on_event=None,
+    publish=None,
     pace: bool = False,
     packet_samples: int | list[int] = 320,
     use_cache: bool = True,
@@ -223,7 +224,11 @@ def stream_v4_utterance(
     extra_config: dict | None = None,
     collect: bool = False,
 ) -> list[dict]:
-    """Consume replay() chunk-by-chunk on the shared utterance clock and publish immediately."""
+    """Receive committed text, optionally await a synchronous sink, then log via on_event.
+
+    Without a sink, visible_ms measures in-process receipt. A sink must return
+    only after accepting the delta or final. Async log writes are outside this interval.
+    """
     now = _clock()
     published_text = ""
     published_ids: list[int] = []
@@ -233,13 +238,16 @@ def stream_v4_utterance(
         pace=pace, packet_samples=packet_samples, use_cache=use_cache,
         max_tokens=max_tokens, max_cache=max_cache, checkpoint_sha256=checkpoint_sha256,
         decoder=decoder, fast_engine=fast_engine, clock=now, requested_backend=requested_backend,
-        extra_config=extra_config,
+        extra_config=({**(extra_config or {}), "publication": "sync_sink"} if publish is not None else extra_config),
     ):
         if event["type"] == "delta":
             published_text += event["delta_text"]
             published_ids.extend(event["text_ids"])
             if published_text != event["text"]:
                 raise RuntimeError(f"{uid}: consumer received non-appendable prefix at chunk {event['chunk']}")
+        if publish is not None:
+            publish(event["type"], event.get("delta_text", ""), event["text"])
+        if event["type"] == "delta":
             vis = now()
             event["visible_ms"] = vis
             event["consumer_ms"] = max(0.0, vis - event.get("committed_ms", vis))
@@ -252,6 +260,36 @@ def stream_v4_utterance(
         if collect:
             collected.append(event)
     return collected
+
+
+def _whole_sentence_choice(scores, mask):
+    raw_value, raw = scores.max(0)
+    value, choice = scores.masked_fill(mask, -torch.inf).max(0)
+    raw, choice, raw_value, value = torch.stack(
+        (raw.float(), choice.float(), raw_value.float(), value.float())
+    ).tolist()
+    if not math.isfinite(raw_value) or not math.isfinite(value):
+        raise ValueError("nonfinite_logits")
+    return int(raw), int(choice)
+
+
+def repeated_suffix_period(ids):
+    """Shortest exact 1..8 token cycle covering at least 12 tokens and four repetitions."""
+    for period in range(1, min(8, len(ids) // 4) + 1):
+        length = max(12, 4 * period)
+        if len(ids) >= length and ids[-length:-period] == ids[-length + period:]:
+            return period
+    return 0
+
+
+class _StopRepeatedBeams:
+    """A healthy beam may still win. Only stop when every live beam is looping."""
+
+    def __call__(self, input_ids, scores, **kwargs):
+        stop = input_ids.size(1) >= 12 and all(
+            repeated_suffix_period(row) for row in input_ids[:, -32:].tolist()
+        )
+        return torch.full((input_ids.size(0),), stop, dtype=torch.bool, device=input_ids.device)
 
 
 @torch.inference_mode()
@@ -274,6 +312,7 @@ def decode_whole_sentence(
     requested_backend: str | None = None,
     allow_backend_fallback: bool = False,
     num_beams: int = 1,
+    repeat_guard: bool = False,
     extra_config: dict | None = None,
 ) -> dict:
     """Whole-sentence publication for FULL and OFF baselines on the same clock."""
@@ -292,6 +331,8 @@ def decode_whole_sentence(
         PROTOCOL, mode, int(model.eos_id), max_tokens, max_cache,
         req_backend, actual_backend, pace, sizes, int(num_beams), extra_config,
     ]
+    if repeat_guard:
+        cfg.append("repeat-guard-v1")
     config_sha256 = hashlib.sha256(json.dumps(cfg, sort_keys=True).encode()).hexdigest()
 
     # Pace arrival so EOF wall-clock matches V4-MFA replay identically.
@@ -393,7 +434,12 @@ def decode_whole_sentence(
         eos = int(model.eos_id)
         if num_beams > 1:
             attn = torch.ones((1, len(prefix)), dtype=torch.long, device=model.device)
+            generation_options = {}
+            if repeat_guard:
+                from transformers import StoppingCriteriaList
+                generation_options["stopping_criteria"] = StoppingCriteriaList([_StopRepeatedBeams()])
             gen = model.llm.generate(
+                **generation_options,
                 inputs_embeds=prefix[None],
                 attention_mask=attn,
                 max_new_tokens=max_tokens,
@@ -418,6 +464,10 @@ def decode_whole_sentence(
                 text_ids = gen
                 if len(gen) >= max_tokens:
                     error = "missing_eos_token_limit"
+            # Beam finalization can append EOS after a stopping criterion fires.
+            if repeat_guard and repeated_suffix_period(text_ids):
+                error = "repeated_token_loop"
+                raw_eos_hit = False
         elif fast_engine is not None:
             if len(prefix) + max_tokens > fast_engine.max_cache_len:
                 if not allow_backend_fallback:
@@ -435,13 +485,15 @@ def decode_whole_sentence(
                 pos = len(prefix)
                 tok_buf = torch.empty((1, 1), dtype=torch.long, device=model.device)
                 for _ in range(max_tokens):
-                    raw_id = int(scores.argmax().item())
-                    picked = int(scores.masked_fill(mask, -torch.inf).argmax().item())
+                    raw_id, picked = _whole_sentence_choice(scores, mask)
                     masked_count += int(raw_id != picked)
                     if picked == eos:
                         raw_eos_hit = raw_id == eos
                         break
                     text_ids.append(picked)
+                    if repeat_guard and repeated_suffix_period(text_ids):
+                        error = "repeated_token_loop"
+                        break
                     tok_buf.fill_(picked)
                     scores = fast_engine._run_step(tok_buf, pos)[0]
                     pos += 1
@@ -458,15 +510,15 @@ def decode_whole_sentence(
                 t_dec = now()
                 mask = _build_full_mask(model.tokenizer, eos, len(scores), scores.device)
                 for _ in range(max_tokens):
-                    raw_id = int(scores.argmax().item())
-                    picked = int(scores.masked_fill(mask, -torch.inf).argmax().item())
+                    raw_id, picked = _whole_sentence_choice(scores, mask)
                     masked_count += int(raw_id != picked)
-                    if not math.isfinite(float(scores[picked].float())):
-                        raise ValueError("nonfinite_logits")
                     if picked == eos:
                         raw_eos_hit = raw_id == eos
                         break
                     text_ids.append(picked)
+                    if repeat_guard and repeated_suffix_period(text_ids):
+                        error = "repeated_token_loop"
+                        break
                     scores = decoder.append(model.embed([picked]))
                 else:
                     error = "missing_eos_token_limit"
@@ -474,9 +526,12 @@ def decode_whole_sentence(
                 decode_ms = now() - t_dec
             finally:
                 decoder.close()
-        text = model.tokenizer.decode(text_ids, skip_special_tokens=False, clean_up_tokenization_spaces=False)
     except (ValueError, OverflowError, RuntimeError, IndexError) as exc:
         error = str(exc)
+    try:
+        text = model.tokenizer.decode(text_ids, skip_special_tokens=False, clean_up_tokenization_spaces=False)
+    except (ValueError, OverflowError, RuntimeError, IndexError) as exc:
+        error = error or str(exc)
 
     final_ms = now()
     event = {
@@ -493,6 +548,8 @@ def decode_whole_sentence(
         "actual_backend": actual_backend,
         "backend_fallback": backend_fallback,
         "num_beams": int(num_beams),
+        "repeat_guard": repeat_guard,
+        "repeat_period": repeated_suffix_period(text_ids) if error == "repeated_token_loop" else None,
         "type": "final",
         "audio_samples": len(wave),
         "eof_received_ms": eof_received_ms,
@@ -576,6 +633,8 @@ def parse_args(argv=None):
     ap.add_argument("--off-psd", choices=("original", "compressed"), default="original")
     ap.add_argument("--num-beams", type=int, default=1,
                     help="Beam width for OFF/FULL whole-sentence baselines (1=greedy, 4=OFF-original)")
+    ap.add_argument("--repeat-guard", action="store_true",
+                    help="Abort sustained FULL/OFF token loops, retaining all tokens and an explicit failure")
     ap.add_argument("--allow-backend-fallback", action="store_true",
                     help="Allow FULL/OFF fast_engine overflow to fall back to native (explicitly recorded)")
     ap.add_argument("--use-streaming-acoustic", action="store_true",
@@ -606,6 +665,10 @@ def _select_device(requested: str | None) -> torch.device:
 
 def main(argv=None) -> int:
     args = parse_args(argv)
+    if args.mode == V4 and args.repeat_guard:
+        raise ValueError("--repeat-guard only applies to FULL/OFF, never to committed V4 text")
+    if args.num_beams < 1:
+        raise ValueError("--num-beams must be positive")
     if args.mode in (V4, FULL) and args.snapshot is None:
         raise ValueError(f"--snapshot is required for mode {args.mode}")
     if not 0 <= args.shard_id < args.num_shards:
@@ -695,7 +758,7 @@ def main(argv=None) -> int:
             checkpoint_sha256=checkpoint_sha256, fast_engine=fast_engine,
             requested_backend=args.backend if args.num_beams == 1 else "hf-beam",
             allow_backend_fallback=args.allow_backend_fallback,
-            num_beams=args.num_beams, extra_config=extra_cfg,
+            num_beams=args.num_beams, repeat_guard=args.repeat_guard, extra_config=extra_cfg,
         )
         if on_event is not None:
             on_event(ev)

@@ -180,12 +180,12 @@ def train(args, raw, frontend, encoder, work, identity, rank, world, *,
         meta = load_snapshot(resume_path, raw, identity,
                              training=(info, optimizer, scheduler, rank))
         progress = meta["progress"]
-        if on_resume_verified is not None and rank == 0:
-            on_resume_verified(meta)
     if args.stop_after and args.stop_after <= progress["step"]:
         raise ValueError("--stop-after must exceed the restored update")
     if progress["step"] >= total:
         raise ValueError("already completed this run")
+    if args.resume and on_resume_verified is not None and rank == 0:
+        on_resume_verified(meta)
     checkpoints = work / "checkpoints"
     trainable = raw.trainable()
     frozen = {k: v._version for k, v in raw.named_parameters() if not v.requires_grad}

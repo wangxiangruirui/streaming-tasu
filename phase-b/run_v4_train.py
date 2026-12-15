@@ -135,7 +135,43 @@ def parse_args(argv=None):
     ap.add_argument("--qwen-dir", type=Path, default=QWEN_DIR)
     ap.add_argument("--projector-file", type=Path, default=INIT_PROJECTOR)
     ap.add_argument("--multitask", type=Path, default=MULTITASK)
-    return ap.parse_args(argv)
+    args = ap.parse_args(argv)
+    if args.check_count < 1:
+        ap.error("--check-count must be positive")
+    if args.check_only and args.resume:
+        ap.error("Use --check-snapshot and a new --run-id for a check-only run")
+    return args
+
+
+def _thresholds(args):
+    return {
+        "max_recompute_logit_delta": float(args.max_logit_delta),
+        "max_native_logit_delta": float(args.max_logit_delta),
+        "max_fast_logit_delta": float(args.max_fast_logit_delta),
+        "tie_margin": float(args.tie_margin),
+        "max_masked_top1_rate": float(args.max_masked_top1_rate),
+        "max_confident_wait_disagreements": int(args.max_confident_wait_disagreements),
+        "max_eos_disagreements": int(args.max_eos_disagreements),
+        "max_free_run_block_mismatch_rate": float(args.max_free_run_block_mismatch_rate),
+        "max_free_run_block_mismatches": args.max_free_run_mismatches,
+    }
+
+
+def _pre_check(args, work, raw, frontend, encoder, thresholds):
+    data = IndexedManifest(args.manifest)
+    try:
+        report = check_real(data[0], raw, frontend, encoder, thresholds=thresholds, run_free_run=False)
+    finally:
+        data.close()
+    (work / "checks/pre_check.json").write_text(
+        json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8"
+    )
+    gate = report["gate"]
+    if not gate["passed"]:
+        print("PRE_CHECK_FAILED", report["id"], gate["failures"], flush=True)
+        return False
+    print("PRE_CHECK_OK", report["id"], json.dumps(report["cache"]), flush=True)
+    return True
 
 
 def _run_post_replay(raw, frontend, encoder, data, count: int, run_id: str, out_dir: Path, max_tokens: int):
@@ -218,6 +254,7 @@ def main(argv=None) -> int:
         if world > 1:
             dist.barrier()
 
+        thresholds = _thresholds(args)
         if args.check_only:
             if rank == 0:
                 if args.check_snapshot is not None:
@@ -235,21 +272,15 @@ def main(argv=None) -> int:
                     )
                     if args.check_fast_ge:
                         fast_engine.warmup(warmup_rescore=False)
+                        if fast_engine.compiled_step_fn is None:
+                            raise RuntimeError("--check-fast-ge requires an active compiled decoder")
                         fast_eager_engine = FastQwenEngine(
                             raw.llm, raw.tokenizer, max_batch_size=1, max_cache_len=4096,
                             compile_graph=False,
                         )
-                thresholds = {
-                    "max_recompute_logit_delta": float(args.max_logit_delta),
-                    "max_native_logit_delta": float(args.max_logit_delta),
-                    "max_fast_logit_delta": float(args.max_fast_logit_delta),
-                    "tie_margin": float(args.tie_margin),
-                    "max_masked_top1_rate": float(args.max_masked_top1_rate),
-                    "max_confident_wait_disagreements": int(args.max_confident_wait_disagreements),
-                    "max_eos_disagreements": int(args.max_eos_disagreements),
-                    "max_free_run_block_mismatch_rate": float(args.max_free_run_block_mismatch_rate),
-                    "max_free_run_block_mismatches": args.max_free_run_mismatches,
-                }
+                if not len(data):
+                    data.close()
+                    raise ValueError("No utterances for cache verification")
                 reports = []
                 for idx in range(min(args.check_count, len(data))):
                     reports.append(
@@ -259,7 +290,7 @@ def main(argv=None) -> int:
                     )
                 data.close()
                 out_path = work / "checks/real_check.json"
-                out_path.write_text(json.dumps(reports, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                out_path.write_text(json.dumps(reports, indent=2, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8")
                 compact = [
                     {
                         "id": r["id"],
@@ -284,6 +315,8 @@ def main(argv=None) -> int:
                     for r in reports
                     for msg in r["gate"]["failures"]
                 ]
+                if args.check_fast_ge and not any(r["cache"]["fast"]["append_token_steps"] for r in reports):
+                    all_failures.append("No compiled text decoding steps verified")
                 if all_failures:
                     print("REAL_CHECK_FAILED", json.dumps({"failures": all_failures, "reports": compact},
                                                           ensure_ascii=False), flush=True)
@@ -291,17 +324,16 @@ def main(argv=None) -> int:
                 print("REAL_CHECK_OK", json.dumps(compact, ensure_ascii=False), flush=True)
             return 0
 
-        if args.pre_check and rank == 0 and args.experiment == V4:
-            data = IndexedManifest(args.manifest)
-            pre = check_real(data[0], raw, frontend, encoder, run_free_run=False)
-            data.close()
-            (work / "checks/pre_check.json").write_text(
-                json.dumps(pre, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-            )
-            print("PRE_CHECK_OK", pre["id"], json.dumps(pre["cache"]), flush=True)
-            raw.train()
-        if world > 1:
-            dist.barrier()
+        if args.pre_check and args.experiment == V4:
+            # No rank may enter train() after a failed numerical check.
+            passed = torch.zeros(1, dtype=torch.int32, device=device)
+            if rank == 0:
+                passed.fill_(int(_pre_check(args, work, raw, frontend, encoder, thresholds)))
+                raw.train()
+            if world > 1:
+                dist.broadcast(passed, src=0)
+            if not passed.item():
+                return 1
 
         def _record_verified_resume(_meta):
             attempt_path = write_run_manifest(
