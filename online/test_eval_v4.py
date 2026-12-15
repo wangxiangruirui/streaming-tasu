@@ -277,6 +277,27 @@ class TestMetrics(unittest.TestCase):
         self.assertEqual(s3["model_wait_chunks"]["exact_0"], 1)
         self.assertEqual(s3["block_ms"]["consumer_publish"]["p50"], 5.0)
 
+    def test_paired_wer_accepts_generator_from_read_rows(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ref_sha = ev.hashlib.sha256(b"hello world").hexdigest()
+            u1_path = root / "mfa_utterances.jsonl"
+            u2_path = root / "full_utterances.jsonl"
+            ev.write_rows(u1_path, [
+                {"id": "u1", "N": 2, "ref_sha256": ref_sha, "counts": {"C": 1, "S": 1, "D": 0, "I": 0}},
+                {"id": "u2", "N": 2, "ref_sha256": ref_sha, "counts": {"C": 2, "S": 0, "D": 0, "I": 0}},
+            ])
+            ev.write_rows(u2_path, [
+                {"id": "u1", "N": 2, "ref_sha256": ref_sha, "counts": {"C": 2, "S": 0, "D": 0, "I": 0}},
+                {"id": "u2", "N": 2, "ref_sha256": ref_sha, "counts": {"C": 2, "S": 0, "D": 0, "I": 0}},
+            ])
+            gen = ev.read_rows(u1_path)
+            pw = ev.paired_wer(gen, u2_path, 1000, 42)
+            self.assertEqual(pw["utterances"], 2)
+            self.assertEqual(pw["valid_draws"], 1000)
+            self.assertAlmostEqual(pw["delta"], 25.0)
+            self.assertIsNotNone(pw["ci95"])
+
 
 if __name__ == "__main__":
     unittest.main()

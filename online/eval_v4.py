@@ -478,6 +478,7 @@ def paired_wer(utterances, path, repeats, seed):
     """Paired utterance resampling with a fresh pooled reference denominator per draw."""
     if repeats < 1:
         raise ValueError("Expected positive bootstrap repeats")
+    utterances = list(utterances)
     other = {}
     for item in read_rows(path):
         if item["id"] in other:
