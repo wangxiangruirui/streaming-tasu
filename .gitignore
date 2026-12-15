@@ -1,8 +1,7 @@
 *
 !*/
 !*.py
-!*.sh
-!*.md
+!README.md
 !.gitignore
 !.gitattributes
 !full-test-clean/assets/recipe.json
@@ -16,4 +15,7 @@
 **/archive/
 **/kernel_meta/
 **/__pycache__/
+**/dev-compare.*/
+**/card_slots/
+**/shared_queue/
 .venv/

@@ -133,11 +133,12 @@ class CandidateScorer:
 
     modes = ("reference", "compact", "shared-prefix", "audit-compact", "audit-shared-prefix")
 
-    def __init__(self, reference, mode="reference"):
+    def __init__(self, reference, mode="reference", shared_prefix_fn=None):
         if mode not in self.modes:
             raise ValueError(f"Unknown candidate scoring mode {mode!r}")
         self.reference = reference
         self.mode = mode
+        self.shared_prefix_fn = shared_prefix_fn
         self.last_audit = None
 
     def __call__(self, llm, tokenizer, prefix_embed, candidates, device):
@@ -146,8 +147,12 @@ class CandidateScorer:
             return self.reference(llm, tokenizer, prefix_embed, candidates, device)
         use_audit = self.mode.startswith("audit-")
         backend = self.mode.removeprefix("audit-")
-        score = (score_candidates_compact if backend == "compact"
-                 else score_candidates_shared_prefix)
+        if backend == "compact":
+            score = score_candidates_compact
+        elif self.shared_prefix_fn is not None:
+            score = lambda _llm, _tok, p_emb, cands, _dev: self.shared_prefix_fn(p_emb, cands)
+        else:
+            score = score_candidates_shared_prefix
         if not use_audit:
             return score(llm, tokenizer, prefix_embed, candidates, device)
 

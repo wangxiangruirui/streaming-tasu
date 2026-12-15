@@ -105,7 +105,7 @@ def index_records(path, field_names):
     return index
 
 
-def score(events, annotations, tokens, expected=None, replay="auto"):
+def score(events, annotations, tokens, expected=None, replay="auto", max_sample_diff=0):
     sessions = defaultdict(list)
     for event in events:
         if event.get("type") in ("partial", "final"):
@@ -127,13 +127,14 @@ def score(events, annotations, tokens, expected=None, replay="auto"):
         else:
             counts["missing_alignments"] += 1
         if word_intervals and subtitle_events:
-            score_utterance(uid, subtitle_events, annotation, tokens, replay, counts, values, groups)
+            score_utterance(uid, subtitle_events, annotation, tokens, replay, counts, values, groups,
+                            max_sample_diff=max_sample_diff)
         for group in groups:
             counters[group].update(counts)
 
     fields = ("utterances", "traced_utterances", "annotated_utterances", "empty_alignments",
               "missing_alignments", "segmented_utterances", "unfinished_utterances",
-              "annotation_sample_mismatches", "missing_token_traces", "evaluated_utterances",
+              "annotation_sample_mismatches", "annotation_sample_tolerance_matches", "missing_token_traces", "evaluated_utterances",
               "audio_length_verified_utterances", "paced_evaluated_utterances", "reference_words",
               "matched_words", "ctc_frames")
     def summary(group):
@@ -147,6 +148,7 @@ def score(events, annotations, tokens, expected=None, replay="auto"):
 
     return {
         **summary("all"),
+        "max_sample_diff": max_sample_diff,
         "subsets": {group: summary(group) for group in sorted(counters) if group != "all"},
         "unexpected_trace_ids": sorted(set(sessions).difference(ids)),
         "definitions": {
@@ -158,7 +160,7 @@ def score(events, annotations, tokens, expected=None, replay="auto"):
     }
 
 
-def score_utterance(uid, events, annotation, tokens, replay, counts, values, groups):
+def score_utterance(uid, events, annotation, tokens, replay, counts, values, groups, max_sample_diff=0):
     if any(event.get("segment", 0) for event in events) or any(
         event["type"] == "final" and event.get("reason") != "audio_eos" for event in events
     ):
@@ -173,9 +175,12 @@ def score_utterance(uid, events, annotation, tokens, replay, counts, values, gro
     total_samples = finals[0].get("audio_samples")
     annotation_samples = annotation.get("num_samples")
     if total_samples is not None and annotation_samples is not None:
-        if total_samples != annotation_samples:
+        sample_diff = abs(total_samples - annotation_samples)
+        if sample_diff > max_sample_diff:
             counts["annotation_sample_mismatches"] += 1
             return
+        if sample_diff > 0:
+            counts["annotation_sample_tolerance_matches"] += 1
         counts["audio_length_verified_utterances"] += 1
     blocks = events[:-1]
     if any("ctc_frame_token_ids" not in event for event in blocks) or (
@@ -225,15 +230,18 @@ def main():
     parser.add_argument("--tokens", type=Path, required=True)
     parser.add_argument("--manifest", type=Path, help="Expected utterance IDs for coverage")
     parser.add_argument("--replay", choices=("auto", "paced", "unpaced"), default="auto")
+    parser.add_argument("--max-sample-diff", type=int, default=0)
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
+    if args.max_sample_diff < 0:
+        parser.error("--max-sample-diff must be >= 0")
     annotations = index_records(args.annotations, ("utterance_id", "id", "key"))
     tokens = json.loads(args.tokens.read_text(encoding="utf-8"))
     if not isinstance(tokens, list) or not tokens or not all(isinstance(token, str) for token in tokens):
         raise ValueError("tokens.json must be the ordered SenseVoice vocabulary")
     expected = index_records(args.manifest, ("key", "utterance_id", "id")) if args.manifest else None
     events = (event for path in args.events for event in read_jsonl(path))
-    result = score(events, annotations, tokens, expected, args.replay)
+    result = score(events, annotations, tokens, expected, args.replay, max_sample_diff=args.max_sample_diff)
     paths = [*args.events, args.annotations, args.tokens]
     if args.manifest:
         paths.append(args.manifest)

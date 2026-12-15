@@ -48,10 +48,9 @@ from eval_streaming import (
 )
 
 
-def load_phase_b_model(ckpt_dir: Path, device: torch.device):
+def load_phase_b_model(ckpt_dir: Path, device: torch.device, attn_implementation: str = "eager"):
     from aispeech_asr_config import ModelConfig
     from model.projector import EncoderProjectorLinearSiLU
-    from utils.npu_flash_attn import patch_npu_flash_attn
 
     tokenizer = AutoTokenizer.from_pretrained(str(LLM_DIR))
     tokenizer.pad_token_id = tokenizer.eos_token_id
@@ -59,7 +58,11 @@ def load_phase_b_model(ckpt_dir: Path, device: torch.device):
     tokenizer.default_ignore_token = -100
     tokenizer.default_speech_token = tokenizer.convert_tokens_to_ids("<speech>")
 
-    llm = AutoModelForCausalLM.from_pretrained(str(LLM_DIR), attn_implementation="eager", torch_dtype=torch.bfloat16)
+    llm = AutoModelForCausalLM.from_pretrained(
+        str(LLM_DIR),
+        attn_implementation=attn_implementation,
+        torch_dtype=torch.bfloat16,
+    )
     llm = PeftModel.from_pretrained(llm, str(ckpt_dir / "lora"))
     llm = llm.merge_and_unload()
     load_wait_control(ckpt_dir, llm, tokenizer)
@@ -73,7 +76,9 @@ def load_phase_b_model(ckpt_dir: Path, device: torch.device):
         encoder_projector="linear-silu", encoder_projector_ds_rate=1,
     )
     projector = EncoderProjectorLinearSiLU(mcfg)
-    patch_npu_flash_attn()
+    if attn_implementation == "eager":
+        from utils.npu_flash_attn import patch_npu_flash_attn
+        patch_npu_flash_attn()
     projector.load_state_dict(torch.load(str(ckpt_dir / "projector.pt"), map_location="cpu"), strict=True)
     projector.eval()
     for p in projector.parameters():

@@ -115,7 +115,7 @@ def event_paced(events, replay):
     return explicit if explicit is not None else recorded
 
 
-def score(events, annotations, replay="auto"):
+def score(events, annotations, replay="auto", max_sample_diff=0):
     utterances = defaultdict(list)
     for event in events:
         if event.get("type") in EVENTS:
@@ -139,12 +139,22 @@ def score(events, annotations, replay="auto"):
         annotation, expected_samples = annotations.get(uid, ([], None))
         eof_events = [e for e in turns if e["type"] == "final" and e.get("reason") == "audio_eos"]
         observed_samples = eof_events[-1].get("audio_samples") if eof_events else None
-        if expected_samples is not None and observed_samples is not None and expected_samples != observed_samples:
-            annotation = []
-            counts["annotation_sample_mismatches"] += 1
+        if expected_samples is not None and observed_samples is not None:
+            sample_diff = abs(expected_samples - observed_samples)
+            if sample_diff > max_sample_diff:
+                annotation = []
+                counts["annotation_sample_mismatches"] += 1
+            elif sample_diff > 0:
+                counts["annotation_sample_tolerance_matches"] += 1
         if annotation:
             counts["aligned_utterances"] += 1
         ref, word_ends = zip(*annotation) if annotation else ((), ())
+        if ref:
+            counts["aligned_reference_words"] += len(ref)
+        seen_preview_words = set()
+        seen_stable_words = set()
+        last_preview_hyp = None
+        last_stable_hyp = None
 
         for event in turns:
             kind = event["type"]
@@ -212,17 +222,45 @@ def score(events, annotations, replay="auto"):
                     if paced:
                         append_if_available(timing["first_partial_audio_ready_to_visible_ms"], elapsed, ready_ms)
 
-                if first_matched and ref and hyp:
-                    candidates = align_to_reference_prefix(ref, finalized_words + hyp)
-                    match = next((i for i, j in candidates if j >= len(finalized_words)), None)
-                    if match is not None:
-                        first_matched = False
-                        end = word_ends[match]
-                        append_if_available(timing["first_matched_word_audio_consumed_minus_reference_end_ms"],
-                                            consumed_ms, end)
-                        if paced:
-                            append_if_available(timing["first_matched_word_visible_minus_reference_end_ms"],
-                                                elapsed, end)
+                if ref and hyp and hyp != last_preview_hyp:
+                    last_preview_hyp = hyp
+                    preview_matches = align_to_reference_prefix(ref, finalized_words + hyp)
+                    if first_matched:
+                        match = next((i for i, j in preview_matches if j >= len(finalized_words)), None)
+                        if match is not None:
+                            first_matched = False
+                            end = word_ends[match]
+                            append_if_available(timing["first_matched_word_audio_consumed_minus_reference_end_ms"],
+                                                consumed_ms, end)
+                            if paced:
+                                append_if_available(timing["first_matched_word_visible_minus_reference_end_ms"],
+                                                    elapsed, end)
+                    for i, j in preview_matches:
+                        if j >= len(finalized_words) and i not in seen_preview_words:
+                            seen_preview_words.add(i)
+                            counts["preview_matched_words"] += 1
+                            end = word_ends[i]
+                            append_if_available(timing["preview_word_audio_ready_minus_reference_end_ms"],
+                                                ready_ms, end)
+                            if paced:
+                                append_if_available(timing["preview_word_visible_minus_reference_end_ms"],
+                                                    elapsed, end)
+
+                if ref and "stable_text" in event:
+                    stable_hyp = words(event["stable_text"])
+                    if stable_hyp and stable_hyp != last_stable_hyp:
+                        last_stable_hyp = stable_hyp
+                        stable_matches = align_to_reference_prefix(ref, finalized_words + stable_hyp)
+                        for i, j in stable_matches:
+                            if j >= len(finalized_words) and i not in seen_stable_words:
+                                seen_stable_words.add(i)
+                                counts["stable_matched_words"] += 1
+                                end = word_ends[i]
+                                append_if_available(timing["stable_word_audio_ready_minus_reference_end_ms"],
+                                                    ready_ms, end)
+                                if paced:
+                                    append_if_available(timing["stable_word_visible_minus_reference_end_ms"],
+                                                        elapsed, end)
 
             if kind == "final":
                 counts["final_events"] += 1
@@ -230,6 +268,8 @@ def score(events, annotations, replay="auto"):
                 counts["finalized_segment_erased_words"] += erasures[segment]
                 closed.add(segment)
                 finalized_words.extend(hyp)
+                last_preview_hyp = None
+                last_stable_hyp = None
                 for stage in ("final_decode_ms", "prepare_prompt_ms", "generate_ms", "rerank_ms"):
                     append_if_available(timing[stage], event.get(stage))
                 reason = event.get("reason")
@@ -273,7 +313,8 @@ def score(events, annotations, replay="auto"):
             "paced_utterances", "unpaced_utterances", "unknown_pacing_utterances",
             "utterances_with_nonempty_partial", "utterances_with_final", "unfinished_segments",
             "partial_events", "final_events", "audio_eos_finals", "aligned_utterances",
-            "annotation_sample_mismatches")},
+            "annotation_sample_mismatches", "annotation_sample_tolerance_matches")},
+        "max_sample_diff": max_sample_diff,
         "first_nonempty_partial": summaries(
             "first_partial_session_elapsed_ms", "first_partial_audio_consumed_ms",
             "first_partial_audio_ready_to_visible_ms"),
@@ -291,6 +332,19 @@ def score(events, annotations, replay="auto"):
             "revisions_erasing_words": counts["revisions_erasing_words"],
             "revision_erasure_rate": fraction("revisions_erasing_words", "revision_opportunities"),
             "stable_revoked_words": counts["stable_revoked_words"] if counts["partials_with_stable_text_tracking"] else None,
+        },
+        "word_latency": {
+            "aligned_reference_words": counts["aligned_reference_words"],
+            "preview_matched_words": counts["preview_matched_words"],
+            "preview_word_coverage": fraction("preview_matched_words", "aligned_reference_words"),
+            "stable_matched_words": counts["stable_matched_words"],
+            "stable_word_coverage": fraction("stable_matched_words", "aligned_reference_words"),
+            **summaries(
+                "preview_word_audio_ready_minus_reference_end_ms",
+                "preview_word_visible_minus_reference_end_ms",
+                "stable_word_audio_ready_minus_reference_end_ms",
+                "stable_word_visible_minus_reference_end_ms",
+            ),
         },
         "finalization": summaries(
             "audio_eof_received_to_final_ms", "audio_clock_end_to_final_ms",
@@ -324,10 +378,13 @@ def main():
     parser.add_argument("--events", type=Path, required=True)
     parser.add_argument("--annotations", type=Path, help="Optional word-alignment JSON Lines")
     parser.add_argument("--replay", choices=("auto", "paced", "unpaced"), default="auto")
+    parser.add_argument("--max-sample-diff", type=int, default=0)
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
+    if args.max_sample_diff < 0:
+        parser.error("--max-sample-diff must be >= 0")
     annotations = load_annotations(args.annotations) if args.annotations else {}
-    result = score(read_jsonl(args.events), annotations, args.replay)
+    result = score(read_jsonl(args.events), annotations, args.replay, max_sample_diff=args.max_sample_diff)
     encoded = json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
     if args.output:
         args.output.write_text(encoded, encoding="utf-8")
