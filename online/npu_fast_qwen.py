@@ -7,6 +7,7 @@ shared-prefix candidate rescoring. Falls back cleanly on CPU for unit tests.
 
 from __future__ import annotations
 
+import threading
 import time
 from typing import Iterable, Sequence
 
@@ -196,6 +197,7 @@ class FastQwenEngine(nn.Module):
         self._cached_prefix_len = 0
         self._cached_prefix_logits: torch.Tensor | None = None
         self._cached_prefix_ref: torch.Tensor | None = None
+        self._stream_lock = threading.Lock()
 
         self.compile_requested = bool(compile_graph and self.is_npu and torchair is not None)
         self.compiled_step_fn = None
@@ -327,20 +329,27 @@ class FastQwenEngine(nn.Module):
         *,
         logits_from: int,
         broadcast_batch: int = 1,
+        start_pos: int = 0,
     ) -> torch.Tensor:
-        """Run fused prefill over [T, H], populate static KV cache [0..T-1], return logits[logits_from:]."""
+        """Append [T, H] at the absolute start_pos. logits_from is relative to these T rows."""
         seq_len = int(embeds.shape[0])
-        if seq_len > self.max_cache_len:
-            raise ValueError(f"Sequence length {seq_len} exceeds max_cache_len {self.max_cache_len}")
+        end = start_pos + seq_len
+        if not 0 <= start_pos < end <= self.max_cache_len or not 0 <= logits_from < seq_len:
+            raise ValueError(f"Invalid cache span [{start_pos}, {end}) or relative logits_from={logits_from}")
+        if not 1 <= broadcast_batch <= self.max_batch_size or (start_pos and broadcast_batch != 1):
+            raise ValueError("Only initial prefill can broadcast to multiple slots")
 
         h = embeds.to(device=self.device, dtype=self.dtype).unsqueeze(0)  # [1, T, H]
-        cos = self.cos_table[:seq_len].view(1, 1, seq_len, self.head_dim)
-        sin = self.sin_table[:seq_len].view(1, 1, seq_len, self.head_dim)
+        cos = self.cos_table[start_pos:end].view(1, 1, seq_len, self.head_dim)
+        sin = self.sin_table[start_pos:end].view(1, 1, seq_len, self.head_dim)
         tri_bool = (
             torch.triu(torch.ones((seq_len, seq_len), dtype=torch.bool, device=self.device), diagonal=1)
-            if self.is_npu
+            if self.is_npu and not start_pos
             else None
         )
+        if start_pos:
+            # Absolute query i can see all history and the first i+1 new keys.
+            mask = self.decode_mask_table[start_pos:end, :end].view(1, 1, 1, seq_len, end)
 
         for idx in range(self.num_layers):
             residual = h
@@ -355,13 +364,22 @@ class FastQwenEngine(nn.Module):
             q = self._rotary(q, cos, sin)
             k = self._rotary(k, cos, sin)
 
-            self.k_caches[idx][:1, :, :seq_len, :].copy_(k)
-            self.v_caches[idx][:1, :, :seq_len, :].copy_(v)
+            self.k_caches[idx][:1, :, start_pos:end, :].copy_(k)
+            self.v_caches[idx][:1, :, start_pos:end, :].copy_(v)
             if broadcast_batch > 1:
                 self.k_caches[idx][1:broadcast_batch, :, :seq_len, :].copy_(k.expand(broadcast_batch - 1, -1, -1, -1))
                 self.v_caches[idx][1:broadcast_batch, :, :seq_len, :].copy_(v.expand(broadcast_batch - 1, -1, -1, -1))
 
-            if self.is_npu:
+            if start_pos:
+                # A rectangular suffix has a different causal diagonal from an
+                # independent prompt. Only read populated rows, even after reuse.
+                k_all = self.k_caches[idx][:1, :, :end].unsqueeze(2)
+                v_all = self.v_caches[idx][:1, :, :end].unsqueeze(2)
+                grouped = q.reshape(1, self.num_kv_heads, self.kv_groups, seq_len, self.head_dim)
+                scores = torch.matmul(grouped, k_all.transpose(-2, -1)) * self.scale
+                prob = F.softmax(scores + mask, dim=-1, dtype=torch.float32).to(q.dtype)
+                attn_out = torch.matmul(prob, v_all).reshape_as(q)
+            elif self.is_npu:
                 attn_out = torch_npu.npu_prompt_flash_attention(
                     q, k, v,
                     num_heads=self.num_heads,
@@ -385,6 +403,10 @@ class FastQwenEngine(nn.Module):
 
         h_keep = self._rms_norm(h[:, logits_from:, :], self.norm_weight)
         return self.lm_head(h_keep)[0]  # [T - logits_from, V]
+
+    def open_stream(self, wait_id: int, *, max_cache: int | None = None):
+        """Lease this engine's single static cache to one interleave-v1 session."""
+        return FastQwenStream(self, wait_id, max_cache)
 
     @torch.inference_mode()
     def prefill(self, prefix_embed: torch.Tensor, *, broadcast_batch: int = 1) -> torch.Tensor:
@@ -954,3 +976,57 @@ class FastQwenEngine(nn.Module):
                     tok_lp[-1] = torch.logaddexp(tok_lp[-1], lp[-1, wait_id])
                 out_scores.append(first_scores[i] + tok_lp.sum())
         return torch.stack(out_scores).tolist(), lengths
+
+
+class FastQwenStream:
+    """Exclusive append-only use of a merged Qwen model and its learned WAIT head."""
+
+    def __init__(self, engine: FastQwenEngine, wait_id: int, max_cache: int | None):
+        self.engine = engine
+        self.length = 0
+        self.closed = False
+        self.max_cache = engine.max_cache_len if max_cache is None else max_cache
+        if not 1 <= self.max_cache <= engine.max_cache_len or engine.max_batch_size != 1:
+            raise ValueError("V4 requires a single cache slot with sufficient capacity")
+        if hasattr(engine.hf_llm, "merge_and_unload"):
+            raise ValueError("Merge LoRA before constructing FastQwenEngine")
+        if (getattr(engine.lm_head, "wait_id", None) != wait_id
+                or not hasattr(engine.lm_head, "wait_row")):
+            raise ValueError("Missing or mismatched independent WAIT output row")
+        if not engine._stream_lock.acquire(blocking=False):
+            raise RuntimeError("Use a separate FastQwenEngine per concurrent session")
+        engine._cached_prefix_len = 0
+        engine._cached_prefix_logits = engine._cached_prefix_ref = None
+
+    def _check(self, n):
+        if self.closed:
+            raise ValueError("cache_closed")
+        if self.length + n > self.max_cache:
+            raise OverflowError("cache_overflow")
+
+    @torch.inference_mode()
+    def append(self, embeds):
+        """Prompt, variable-length acoustic rows and learned control inputs."""
+        if embeds.ndim != 2 or not len(embeds):
+            raise ValueError("expected_nonempty_embedding_matrix")
+        self._check(len(embeds))
+        logits = self.engine._prefill_embeds(embeds, logits_from=len(embeds) - 1,
+                                            start_pos=self.length)
+        self.length += len(embeds)
+        return logits[0]
+
+    @torch.inference_mode()
+    def append_token(self, token):
+        """Only ordinary text uses the optional graph. WAIT has its own input vector."""
+        self._check(1)
+        if token == self.engine.lm_head.wait_id:
+            raise ValueError("Append the WAIT input vector instead of its base embedding")
+        ids = torch.tensor([[token]], device=self.engine.device, dtype=torch.long)
+        scores = self.engine._run_step(ids, self.length)
+        self.length += 1
+        return scores[0]
+
+    def close(self):
+        if not self.closed:
+            self.closed = True
+            self.engine._stream_lock.release()
