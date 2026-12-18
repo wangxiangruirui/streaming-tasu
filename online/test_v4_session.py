@@ -87,6 +87,15 @@ class Acoustic:
 
 
 class SessionTest(unittest.TestCase):
+    def test_wait_bias_only_affects_non_flush_decisions(self):
+        script = Script((101, 105), (101, 105), 105, 106)
+        session = Session(ToyModel(), "a", "unit", decoder=script, extra_config={"wait_bias": 1.5})
+        first = session.commit(block(1))
+        self.assertEqual(first["text"], "")
+        self.assertEqual(first["stop_scores"]["wait"], 9)
+        self.assertEqual(session.commit(block(2, is_flush=True))["text"], "we")
+        self.assertEqual(session.finish(16000)["status"], "ok")
+
     def test_hand_calculation_and_interleaved_sessions(self):
         script = Script(101, 105, 105, 102, 105, 106)
         a = Session(ToyModel(), "a", "unit", decoder=script, checkpoint_sha256="deadbeef")

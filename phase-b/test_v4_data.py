@@ -63,6 +63,18 @@ class TestV4Data(unittest.TestCase):
         self.assertEqual([b.core_end_sample for b in plan.block_plans], [10560, 21120, 24960])
         self.assertEqual([b.frame_start for b in plan.block_plans], [0, 11, 22])
 
+    def test_mfa_delay_preserves_word_times_and_clips_last_block(self):
+        row = fixture("one two end", [("one", 5, 600), ("two", 601, 660), ("end", 1350, 1560)])
+        for delay, expected in [(0, [1, 1, 3]), (60, [1, 2, 3]), (120, [2, 2, 3])]:
+            tok = CharacterTokenizer()
+            p = data.make_plan(row, tok, [11, 11, 4], 24960, mfa_delay_ms=delay)
+            self.assertEqual([w["mfa_chunk"] for w in p.words], [1, 1, 3])
+            self.assertEqual([w["emit_chunk"] for w in p.words], expected)
+            self.assertEqual([w["end_ms"] for w in p.words], [600, 660, 1560])
+            self.assertEqual(tok.decode([t for b in p.block_plans for t in b.delta_ids]), "one two end")
+        with self.assertRaises(ValueError):
+            data.make_plan(row, tok, [11, 11, 4], 24960, mfa_delay_ms=-1)
+
     def test_first_two_empty_and_long_word(self):
         r = fixture("  we’re  ALL-RIGHT. ", [("we're", 20, 1340), ("all-right.", 1380, 1540)])
         p = data.make_plan(r, CharacterTokenizer(), [11, 11, 4], 24960)

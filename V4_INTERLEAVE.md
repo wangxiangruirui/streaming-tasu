@@ -1,6 +1,12 @@
 # TASU-Stream v4 (`interleave-v1`) 实现说明与交接单
 
-本分支（`edit_template`，基线提交 `9465d692c766159c638400ebd126401fcd9be185`）在已有 `Stream_v3.1/` 工作区内实现了 TASU-Stream v4（主实验 `V4-MFA`、等预算整句对照 `FULL` 与离线基线 `OFF`），协议版本为 `interleave-v1`。
+原分支（`edit_template`，基线提交 `9465d692c766159c638400ebd126401fcd9be185`）在已有 `Stream_v3.1/` 工作区内实现了 TASU-Stream v4（主实验 `V4-MFA`、等预算整句对照 `FULL` 与离线基线 `OFF`），协议版本为 `interleave-v1`。
+
+## MFA_Delay 分支
+
+- D60 为主实验，D120 为对照。在原有 `torchrun ... phase-b/run_v4_train.py` 命令中分别加 `--mfa-delay-ms 60` 或 `--mfa-delay-ms 120`。默认 0。非零值只适用于 V4-MFA，续训必须沿用相同延后量。
+- 训练将原词尾加上延后量，裁剪到音频末端，再按原有核心块边界归属。跨词子词沿用原有处理。原始 MFA 时间戳、模型输入、块长、右看和延迟计时基准不变。
+- 在 `online/run_v4_eval.sh` 的八个位置参数之后追加 `--wait-bias 0.5`。该值仅加在非结束块的 WAIT 分数上，默认 0。推理无需 MFA 标签。两组统一用末步权重、四卡实时回放完整 dev-clean 和 dev-other，先比较词级可见延迟与 WER，再看 EOF 定稿延迟。
 
 ## 1. 核心协议与初始化约束
 
