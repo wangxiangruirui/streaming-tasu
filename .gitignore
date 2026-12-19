@@ -2,6 +2,9 @@
 !*/
 !*.py
 !README.md
+!REPRODUCE.md
+!repro/dev.sh
+!repro/lock.json
 !.gitignore
 !.gitattributes
 !V4_INTERLEAVE.md

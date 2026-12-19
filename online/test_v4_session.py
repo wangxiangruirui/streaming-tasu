@@ -87,6 +87,28 @@ class Acoustic:
 
 
 class SessionTest(unittest.TestCase):
+    def test_dynamic_wait_text_margin_and_flush(self):
+        session = Session(ToyModel(), "a", "unit", decoder=Script(),
+                          extra_config={"ctx_policy": "dynamic"})
+        self.assertEqual(session.meta["policy"], "dynamic")
+        self.assertNotEqual(session.meta["config_sha256"],
+                            Session(ToyModel(), "a", "unit", decoder=Script()).meta["config_sha256"])
+
+        def pick(second, wait, flush=False):
+            scores = torch.zeros(110, dtype=torch.bfloat16)
+            scores[101], scores[102], scores[105] = 10, second, wait
+            scores[0], scores[106], scores[109] = 11, 12, 13  # pad, EOS and unused
+            event = {"is_flush": flush, "masked_count": 0, "raw_top_ids": []}
+            return session._choose(scores, event)
+
+        self.assertEqual(pick(9, 9.25), 105)  # exactly 1.0, boost by 1
+        self.assertEqual(pick(8, 9.25), 101)  # exclude WAIT from the margin
+        self.assertEqual(pick(8, 9.75), 105)  # still boost by 0.5
+        self.assertEqual(pick(9, 9.75, flush=True), 101)
+        with self.assertRaises(ValueError):
+            Session(ToyModel(), "a", "unit", decoder=Script(),
+                    extra_config={"ctx_policy": "dynamic", "wait_bias": 0.5})
+
     def test_wait_bias_only_affects_non_flush_decisions(self):
         script = Script((101, 105), (101, 105), 105, 106)
         session = Session(ToyModel(), "a", "unit", decoder=script, extra_config={"wait_bias": 1.5})

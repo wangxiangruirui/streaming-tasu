@@ -24,6 +24,16 @@ import v4_session as vs
 
 
 class TestV4Replay(unittest.TestCase):
+    def test_dynamic_wait_cli(self):
+        args = ["--manifest", "unused", "--output", "unused"]
+        self.assertFalse(rep.parse_args(args).dynamic_wait)
+        self.assertTrue(rep.parse_args(args + ["--dynamic-wait"]).dynamic_wait)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            rep.parse_args(args + ["--wait-bias", "0.5", "--dynamic-wait"])
+        for mode in ("FULL", "OFF"):
+            with self.assertRaisesRegex(ValueError, "--dynamic-wait"):
+                rep.main(args + ["--mode", mode, "--dynamic-wait"])
+
     def test_parse_packet_sizes_and_psd_drop_blank(self):
         self.assertEqual(rep.parse_packet_sizes("320"), 320)
         self.assertEqual(rep.parse_packet_sizes("79, 321"), [79, 321])

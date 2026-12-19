@@ -1,0 +1,83 @@
+{
+  "upstream": "00757c8c1a3a3a3c0dca62d9658e60a36bcc3341",
+  "environment": {
+    "python": "3.10.15",
+    "torch": "2.5.1",
+    "torch_npu": "2.5.1.dev20250226",
+    "transformers": "4.49.0",
+    "peft": "0.14.0",
+    "device_name": "Ascend910B4-1"
+  },
+  "sources": {
+    "acoustic": "fc4a2a75fe0f12a28d2c34cdb5b4aa1b15dd3d04cecdc73804d48ed52f69c351",
+    "projector": "1674b42aca51505944604fbeeb060e2069cbfa0207ca750190c72db8ec727727",
+    "sv_tokens": "a2594fc1474e78973149cba8cd1f603ebed8c39c7decb470631f66e70ce58e97",
+    "am.mvn": "29b3c740a2c0cfc6b308126d31d7f265fa2be74f3bb095cd2f143ea970896ae5",
+    "qwen": {
+      "config.json": "98d2ff8cc47488d08a2b0b3acf4eb99ef210779b42bd48605f6b8e36acdbf670",
+      "tokenizer.json": "c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539",
+      "tokenizer_config.json": "5b5d4f65d0acd3b2d56a35b56d374a36cbc1c8fa5cf3b3febbbfabf22f359583",
+      "model.safetensors": "dd924a11b4c220f385b51ffa522daea7c9f3d850e31b162bb5661df483c6d3ee"
+    },
+    "bench-tools/score.py": "1c4bc37d17b13bb98c18a1a58927eb1f8d9148a56c5de729a32ea76062c21588",
+    "Multitask/clean_marks.py": "7cb5204024e46471b68a857b7de048b4f924d43ea9333680e676163730bbdbd7",
+    "Multitask/utils/wenet_compute_cer.py": "851fce4fcfebefeea76621ce738e16beb8c8487525c6e1f037b34ed94d5e4009"
+  },
+  "references": {
+    "train": "9eeb308ccc951dd05f43a060ff0acba6196417753eae3424fc1762ad02413e97",
+    "dev-clean": "c212b6edf7cfa25929b1ada2568f3c43d247f26a254e90cb79a05a9f6d39fcf8",
+    "dev-other": "1dc354136f4897efce87cdd83abbc3f0a341b7acfa19f232af144e55634c613f",
+    "test-clean": "9ef8629c79c8e8309d14f887d1a7b21d7586c5b67a8fcf13a844169886b3a245",
+    "test-other": "abf1f6b7a38ecd1cb059ccd8e28eff8d378a3e634d2e8559793276a55a664630"
+  },
+  "manifests": {
+    "dev-clean.jsonl": "329496064316dd3a5d3ea1d5c7f111bb828138ca4ded3587a40acb5a60e35663",
+    "dev-other.jsonl": "5772eaa7c1dd32af83267424c9fce858f0204cbade9c9e0a6e59b270516bd9a8",
+    "issues.jsonl": "81c487868ae1452d5499816d8224392e9d4dad999cf99128293417300e32443b",
+    "pilot32.jsonl": "0abcd87ee29aebbc99cbf0520977ef6aba1a9261cf386d954cc0e99d4feb82bc",
+    "shortrun_10000.jsonl": "dcaf93d43aeacf51f5bb8801e486ec14d6c668d756ec804338be6990411ec736",
+    "test-clean.jsonl": "05f6de5bebc9452ce9c9bbe054242470b641b311e25f29ea5e5625ae48eb7351",
+    "test-other.jsonl": "185c6b530a6800fca6a56e4d44416baa8b67f383efd43539eae1510cc70212ff",
+    "train.jsonl": "0207f9c630c1775d2fd2ada1e0e572a963b0ec7a3ffa2ec8f6cfb2f2431947bc"
+  },
+  "screen_ids": {
+    "dev-clean": "0bac7082981ff334573efdd628f08d5910bab344ed919fe4b07aa361233036a0",
+    "dev-other": "1fe9aec06a9af40224d5c5779a6abbb6fb82f5a48d08bee88d5f3fb487296a5a"
+  },
+  "snapshots": {
+    "d0": {
+      "commit": "33d5603fdf7773e3d02e0eb474069f54a8b023f7",
+      "path": "runs/v4-step6-4n-20261216-1757-mfa/checkpoints/step-00005860",
+      "weights.pt": "9327b530f9488c961d5d4061aef8fabaeabd089c8595eadd99f75a81471cba3c"
+    },
+    "d60": {
+      "commit": "a82f70d1ec67d0bc6997dc8aed44b681fdaadd2f",
+      "path": "runs/mfa-delay-20261218-d60-mfa/checkpoints/step-00005860",
+      "weights.pt": "9c3a9faef19c20b72df2c34d6c17bcf7cebcc8d9b3c232c486c5bf85d7178256"
+    },
+    "d120": {
+      "commit": "a82f70d1ec67d0bc6997dc8aed44b681fdaadd2f",
+      "path": "runs/mfa-delay-20261218-d120-mfa/checkpoints/step-00005860",
+      "weights.pt": "eb5accdfbd219c37b2c4d8577581e6dadd7fee73e5d6d680585190a75d76826e"
+    },
+    "full": {
+      "commit": "fa1b17f3c3dc5ba21a4acc59658eadc19fbc69fc",
+      "path": "runs/ctx4-20261218-a/models/ctx4-20261218-a-full960/checkpoints/step-00005860",
+      "weights.pt": "1a507833cc364e6c9fb46b1d8f5d7ab559e5d7eee31e9e60e869e56baac61d87"
+    },
+    "mfa10k": {
+      "commit": "2ea2e8c9bc8d12d3effc9b62e17604a77ab481d4",
+      "path": "runs/v4-shortrun10k-mfa-seed42/checkpoints/step-00000210",
+      "weights.pt": "6915e357722db576371e1f55b76e69ec51c364ed36c927602a69d58268525edd"
+    },
+    "full10k": {
+      "commit": "2ea2e8c9bc8d12d3effc9b62e17604a77ab481d4",
+      "path": "runs/v4-shortrun10k-full-seed42/checkpoints/step-00000210",
+      "weights.pt": "45f0a0b359cfbaf7e778f7359c1edfab609cc5aef1e90fd04c0326a65c61dd2d"
+    }
+  },
+  "phase_b": {
+    "projector.pt": "a6b1d565d651f02086c720f4eeb1482a5e4e75eba5ae4ea36574d6bf6dc463c5",
+    "lora/adapter_model.safetensors": "39383f665f09bb008d009ba4ba1ea1e39efc66511684ca5d5d602b6789d5ca4a"
+  }
+}

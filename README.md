@@ -4,7 +4,7 @@
 
 **2026-12-19 · 低延迟主模型为 v4 D60，固定 WAIT 偏置 β = +0.5。** Qwen 从第一块音频开始转写，按块追加文字，已提交的字幕不再改写。在 LibriSpeech 完整开发集上，D60 相比原始 v4 少了 **377 个词错误**，两个切分的正确词可见延迟 P95 均低于 **1 秒**，收到音频结束通知后定稿的中位耗时约 **220 ms**。
 
-[开发集选型](#results) · [历史测试集对比](#historical-test) · [系统演进](#methods) · [D 与 β 的作用](#wait) · [误差与消融](#experiments) · [延迟口径](#latency) · [复现 D60](#reproduce)
+[开发集选型](#results) · [历史测试集对比](#historical-test) · [系统演进](#methods) · [D 与 β 的作用](#wait) · [误差与消融](#experiments) · [延迟口径](#latency) · [复现 D60](#reproduce) · [复现全部对照](REPRODUCE.md)
 
 <a id="results"></a>
 
@@ -371,6 +371,10 @@ $$
 
 ## 6. 代码、评测产物与复现
 
+已有昇腾存档时，在仓库根目录运行 `python repro/report.py --archive`，即可用 CPU 汇总 8 种配置的 16 份完整开发集评测，复核第 1、3、4 节的开发集指标。该命令使用存档的逐词和逐句结果，不启动训练或回放。再用 `python repro/verify.py --archive` 校验六份权重实文件。检查点、音频、对齐文件和评测记录需单独提供。
+
+[复现指南](REPRODUCE.md)列出 SenseVoice 前端训练来源、数据清单恢复、FULL 与动态 WAIT 运行方法、历史版本及复算命令。[校验清单](repro/lock.json)记录提交号、训练环境与 SHA-256。D60 和 D120 的结果仅覆盖开发集。
+
 ### 6.1 代码入口
 
 | 想核查的问题 | 入口 |
@@ -464,7 +468,7 @@ for split in dev-clean dev-other; do
 done
 ```
 
-`4 fused-ge 1` 依次指定四个分片、图模式后端和实时送包。每个切分读取 `$OUT/<split>/score/summary.json`。确认 `full_split` 为真、`paced_utterances` 等于该切分句数、`official_wer` 与 `wer` 一致，并核对 `decode_failures` 和 `backend_fallbacks`。再比较 `word_ms.visible_ms`、`utterance_ms.eof_to_final` 与 `coverage`。上表中的跨切分汇总文件由归档作业脚本额外生成。
+`4 fused-ge 1` 依次指定四个分片、图模式后端和实时送包。每个切分读取 `$OUT/<split>/score/summary.json`。确认 `full_split` 为真、`paced_utterances` 等于该切分句数、`official_wer` 与 `wer` 一致，并核对 `decode_failures` 和 `backend_fallbacks`。再比较 `word_ms.visible_ms`、`utterance_ms.eof_to_final` 与 `coverage`。可用 `python repro/report.py --audit "$AUDIT" --d60 "$OUT" --snapshot "$SNAP"` 汇总本次 D60 结果。复评 D120 时将选项换为 `--d120`。
 
 ### 6.5 Git 工作流
 
