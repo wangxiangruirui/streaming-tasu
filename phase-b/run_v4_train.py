@@ -95,6 +95,8 @@ def parse_args(argv=None):
     ap.add_argument("--run-id", required=True, help="Unique run identifier (writes strictly under runs/<run_id>)")
     ap.add_argument("--run-root", type=Path, default=STREAM_ROOT / "runs")
     ap.add_argument("--manifest", type=Path, required=True, help="Audited training JSONL produced by v4_data.py")
+    ap.add_argument("--mfa-delay-ms", type=int, default=0,
+                    help="V4-MFA only: delay training word targets before assigning blocks")
     ap.add_argument("--epochs", type=int, default=2)
     ap.add_argument("--batch-size", type=int, default=4)
     ap.add_argument("--accum", type=int, default=3)
@@ -136,6 +138,8 @@ def parse_args(argv=None):
     ap.add_argument("--projector-file", type=Path, default=INIT_PROJECTOR)
     ap.add_argument("--multitask", type=Path, default=MULTITASK)
     args = ap.parse_args(argv)
+    if args.mfa_delay_ms < 0 or (args.mfa_delay_ms and args.experiment != V4):
+        ap.error("--mfa-delay-ms must be non-negative and only applies to V4-MFA")
     if args.check_count < 1:
         ap.error("--check-count must be positive")
     if args.check_only and args.resume:
@@ -160,7 +164,8 @@ def _thresholds(args):
 def _pre_check(args, work, raw, frontend, encoder, thresholds):
     data = IndexedManifest(args.manifest)
     try:
-        report = check_real(data[0], raw, frontend, encoder, thresholds=thresholds, run_free_run=False)
+        report = check_real(data[0], raw, frontend, encoder, thresholds=thresholds, run_free_run=False,
+                            mfa_delay_ms=args.mfa_delay_ms)
     finally:
         data.close()
     (work / "checks/pre_check.json").write_text(
@@ -286,7 +291,8 @@ def main(argv=None) -> int:
                     reports.append(
                         check_real(data[idx], raw, frontend, encoder,
                                    fast_engine=fast_engine, fast_eager_engine=fast_eager_engine,
-                                   thresholds=thresholds, run_free_run=True, max_tokens=args.max_tokens)
+                                   thresholds=thresholds, run_free_run=True, max_tokens=args.max_tokens,
+                                   mfa_delay_ms=args.mfa_delay_ms)
                     )
                 data.close()
                 out_path = work / "checks/real_check.json"

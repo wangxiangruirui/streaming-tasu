@@ -3,6 +3,7 @@ import json
 import math
 import random
 import time
+from functools import partial
 from pathlib import Path
 import numpy as np
 import torch
@@ -113,6 +114,8 @@ def load_snapshot(path, raw, identity, *, training=None):
             raise ValueError(f"snapshot checksum mismatch {name}")
     if training:
         info, optimizer, scheduler, rank = training
+        # Snapshots predating delayed targets used the original word ends.
+        meta.setdefault("mfa_delay_ms", 0)
         if any(meta.get(k) != v for k, v in info.items()):
             raise ValueError("not a continuation of this run, configuration or source manifest")
         for name in ["state.pt"] + [f"rng-{i}.pt" for i in range(info["world"])]:
@@ -130,13 +133,14 @@ def load_snapshot(path, raw, identity, *, training=None):
     return meta
 
 
-def make_batch(rows, raw, frontend, encoder):
+def make_batch(rows, raw, frontend, encoder, *, mfa_delay_ms=0):
     from tasu_v31_acoustic import read_pcm, reference_batch
     items = [(r["key"], read_pcm(r["path"])) for r in rows]
     audio = reference_batch(frontend, encoder, raw.device, items)
     batch = []
     for row, (_, wave), blocks in zip(rows, items, audio, strict=True):
-        plan = make_plan(row, raw.tokenizer, [b.frame_count for b in blocks], len(wave))
+        plan = make_plan(row, raw.tokenizer, [b.frame_count for b in blocks], len(wave),
+                         mfa_delay_ms=mfa_delay_ms)
         if any(b.ready_sample != p.ready_sample or b.core_end_sample != p.core_end_sample
                for b, p in zip(blocks, plan.block_plans, strict=True)):
             raise RuntimeError(f"plan mismatch {plan.id}")
@@ -168,6 +172,11 @@ def train(args, raw, frontend, encoder, work, identity, rank, world, *,
     info = dict(identity=identity, run_id=args.run_id, manifest=sha256(Path(args.manifest)), world=world,
                 batch=args.batch_size, accum=args.accum, seed=args.seed, steps=total, epochs=args.epochs,
                 warmup=args.warmup, experiment=raw.experiment, lr=lr_map)
+    delay = getattr(args, "mfa_delay_ms", 0)
+    # Include zero as well to reject resuming a delayed run with the default.
+    info["mfa_delay_ms"] = delay
+    if delay:
+        batch_builder = partial(batch_builder, mfa_delay_ms=delay)
     optimizer, scheduler = optimizer_for(raw, total, args.warmup, lr_map)
     raw.train()
     network = DDP(raw, device_ids=[raw.device.index], broadcast_buffers=False) if world > 1 else raw

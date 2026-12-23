@@ -226,7 +226,10 @@ def _tokens(text, words, tokenizer):
     return ids, owners, spanning
 
 
-def make_plan(row, tokenizer, commit_lengths, num_samples) -> UtterancePlan:
+def make_plan(row, tokenizer, commit_lengths, num_samples, *, mfa_delay_ms: int = 0) -> UtterancePlan:
+    if type(mfa_delay_ms) is not int or mfa_delay_ms < 0:
+        raise ValueError("mfa_delay_ms must be a non-negative integer")
+    delay_samples = mfa_delay_ms * (RATE // 1000)
     if row.get("timing_valid") is False or row["num_samples"] != num_samples:
         raise ValueError(f"untrusted audio length: MFA={row['num_samples']}, decoded={num_samples}")
     if row.get("sample_rate", RATE) != RATE or row.get("channels", 1) != 1:
@@ -239,7 +242,9 @@ def make_plan(row, tokenizer, commit_lengths, num_samples) -> UtterancePlan:
     words = _map_words(row["words"], text)
     for chunk, group in enumerate(assign_words(lengths, num_samples, words), 1):
         for w in group:
-            w.update(mfa_chunk=chunk, emit_chunk=chunk)
+            # Shift only supervision, before resolving tokens that span multiple words.
+            target = min(num_samples, w["end_sample"] + delay_samples)
+            w.update(mfa_chunk=chunk, emit_chunk=bisect_left(ends, target) + 1)
     ids, owners, spanning = _tokens(text, words, tokenizer)
     per_chunk = [[] for _ in lengths]
     for token, index in zip(ids, owners, strict=True):

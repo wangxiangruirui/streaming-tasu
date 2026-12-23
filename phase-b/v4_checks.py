@@ -368,7 +368,7 @@ def check_future_sequence_invariance(model, x):
 @torch.inference_mode()
 def check_real(row, raw, frontend, encoder, fast_engine=None, *,
                fast_eager_engine=None, thresholds: dict | None = None,
-               run_free_run: bool = True, max_tokens: int = 32):
+               run_free_run: bool = True, max_tokens: int = 32, mfa_delay_ms: int = 0):
     from tasu_v31_acoustic import AcousticStream, read_pcm, reference_batch, FIRST_PACKET
     if raw.experiment != V4:
         raise ValueError("use the interleaved model for the protocol check")
@@ -387,7 +387,8 @@ def check_real(row, raw, frontend, encoder, fast_engine=None, *,
         return blocks
 
     gold = reference_batch(frontend, encoder, raw.device, [(uid, wave)])[0]
-    plan = make_plan(row, raw.tokenizer, [b.frame_count for b in gold], len(wave))
+    plan = make_plan(row, raw.tokenizer, [b.frame_count for b in gold], len(wave),
+                     mfa_delay_ms=mfa_delay_ms)
     report = {"id": uid, "num_samples": len(wave), "packets": {}, "plan": []}
     for b, p in zip(gold, plan.block_plans, strict=True):
         if (p.ready_sample, p.core_end_sample) != (b.ready_sample, b.core_end_sample):

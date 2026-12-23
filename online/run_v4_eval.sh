@@ -6,7 +6,14 @@ set -euo pipefail
 ONLINE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 ROOT=$(dirname "$ONLINE")
 REPRO=$(dirname "$(dirname "$ROOT")")/tasu-reproduction
-SCORE_PY="$REPRO/bench-tools/score.py"
+SCORE_PY="${TASU_SCORE_PY:-$REPRO/bench-tools/score.py}"
+if [[ -z "${TASU_SCORE_PY:-}" && ! -f "$SCORE_PY" && -f "$ROOT/full-test-clean/runtime/Multitask/utils/wenet_compute_cer.py" ]]; then
+  SCORE_PY="$ROOT/repro/score.py"
+fi
+if [[ -n "${TASU_SCORE_PY:-}" && ! -f "$SCORE_PY" ]]; then
+  echo "Missing TASU_SCORE_PY: $SCORE_PY" >&2
+  exit 1
+fi
 QWEN_DIR="/aistor/sjtu/hpc_stor01/home/yangyi/model/Qwen2.5-1.5B-Instruct"
 
 export OMP_NUM_THREADS=1

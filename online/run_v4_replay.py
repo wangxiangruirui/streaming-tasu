@@ -623,6 +623,11 @@ def parse_args(argv=None):
     ap.add_argument("--pace", action="store_true", help="Pace PCM input at real-time 16 kHz")
     ap.add_argument("--packet-samples", default="320", help="Fixed int or comma-separated cycle")
     ap.add_argument("--max-tokens", type=int, default=None, help="Per-block cap for V4-MFA (32) or total cap for FULL/OFF (200)")
+    wait = ap.add_mutually_exclusive_group()
+    wait.add_argument("--wait-bias", type=float, default=0.0,
+                      help="V4-MFA only: logit offset for WAIT on non-flush blocks")
+    wait.add_argument("--dynamic-wait", action="store_true",
+                      help="D0 ablation: +1 for a text margin <=1, else +0.5, except on flush")
     ap.add_argument("--max-cache", type=int, default=8192)
     ap.add_argument("--warmup-utterances", type=int, default=0)
     ap.add_argument("--num-shards", type=int, default=1)
@@ -665,6 +670,10 @@ def _select_device(requested: str | None) -> torch.device:
 
 def main(argv=None) -> int:
     args = parse_args(argv)
+    if not math.isfinite(args.wait_bias) or (args.wait_bias and args.mode != V4):
+        raise ValueError("--wait-bias must be finite and only applies to V4-MFA")
+    if args.dynamic_wait and args.mode != V4:
+        raise ValueError("--dynamic-wait only applies to V4-MFA")
     if args.mode == V4 and args.repeat_guard:
         raise ValueError("--repeat-guard only applies to FULL/OFF, never to committed V4 text")
     if args.num_beams < 1:
@@ -737,6 +746,11 @@ def main(argv=None) -> int:
         "use_streaming_acoustic": bool(args.use_streaming_acoustic) if args.mode == OFF else True,
         "off_task_prefix": [0, 1, 2, 2] if (args.mode == OFF and not args.use_streaming_acoustic) else None,
     }
+
+    if args.wait_bias:
+        extra_cfg["wait_bias"] = args.wait_bias
+    if args.dynamic_wait:
+        extra_cfg["ctx_policy"] = "dynamic"
 
     def run_row(row: dict, *, on_event=None, collect: bool = False) -> list[dict]:
         uid = row["key"]

@@ -92,6 +92,12 @@ class Session:
         self.now = clock or _clock()
         self.model = model
         self.max_tokens = max_tokens
+        self.wait_bias = float((extra_config or {}).get("wait_bias", 0.0))
+        if not math.isfinite(self.wait_bias):
+            raise ValueError("nonfinite WAIT bias")
+        self.dynamic_wait = (extra_config or {}).get("ctx_policy") == "dynamic"
+        if self.dynamic_wait and self.wait_bias:
+            raise ValueError("dynamic WAIT cannot be combined with fixed WAIT bias")
         self.wait, self.eos = int(model.wait_id), int(model.eos_id)
         tokenizer = model.tokenizer
         self.vocab_size = getattr(tokenizer, "vocab_size", None) or len(tokenizer)
@@ -122,6 +128,10 @@ class Session:
         )
         if checkpoint_sha256 is not None:
             self.meta["checkpoint_sha256"] = checkpoint_sha256
+        if self.wait_bias:
+            self.meta["wait_bias"] = self.wait_bias
+        if self.dynamic_wait:
+            self.meta["policy"] = "dynamic"
         self.text_ids = []
         self.text = ""
         self.frames = self.chunks = self.masked_count = 0
@@ -152,6 +162,17 @@ class Session:
             self.mask[self.wait] = False
         allowed = scores.masked_fill(self.mask, -torch.inf)
         raw_score, raw = scores.max(0)
+        if self.dynamic_wait and not event["is_flush"]:
+            # ctx4-20261218-a/policies.py: exclude WAIT as well as masked specials.
+            allowed = allowed.float()
+            other = allowed.clone()
+            other[self.wait] = -torch.inf
+            best = torch.topk(other, 2).values
+            bias = 0.5 + 0.5 * (best[0] - best[1] <= 1.0).float()
+            allowed[self.wait] = allowed[self.wait] + bias
+        elif self.wait_bias and not event["is_flush"]:
+            allowed = allowed.float()
+            allowed[self.wait:self.wait + 1].add_(self.wait_bias)
         top_score, picked = allowed.max(0)
         # One host read per decision, including the unmasked top and both control scores.
         raw, picked, raw_val, val, wait, eos = torch.stack(

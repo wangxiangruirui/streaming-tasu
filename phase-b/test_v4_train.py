@@ -149,6 +149,11 @@ class TestV4Train(unittest.TestCase):
                          w_cont, identity, 0, 1, batch_builder=_mock_batch_builder)
             with self.assertRaisesRegex(ValueError, "mismatch"):
                 vt.load_snapshot(snap1, m_res2, dict(identity, unit="other"))
+            different_delay = make_args("run-a", stop_after=3, resume=snap1)
+            different_delay.mfa_delay_ms = 60
+            with self.assertRaisesRegex(ValueError, "not a continuation"):
+                vt.train(different_delay, m_res2, None, None, w_res, identity, 0, 1,
+                         batch_builder=_mock_batch_builder)
             # Corrupt weights.pt
             bad_snap = w_res / "checkpoints/step-00000001/weights.pt"
             orig = bad_snap.read_bytes()
